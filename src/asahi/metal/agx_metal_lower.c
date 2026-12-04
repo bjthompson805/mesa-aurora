@@ -249,6 +249,32 @@ agx_metal_lower_bindings(nir_shader *nir, const char **error)
    return true;
 }
 
+/* A texture read, sample or gather into a half/short vector: read 32-bit,
+ * then convert. M5 takes texture reads only through the heaps (texture
+ * instructions have no 32-bit bindless form there), and
+ * agx_nir_lower_g17g_indexed_reads admits only 32-bit results. */
+static bool
+widen_16bit_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->def.bit_size != 16 || nir_tex_instr_is_query(tex))
+      return false;
+
+   const nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
+   b->cursor = nir_after_instr(&tex->instr);
+   tex->def.bit_size = 32;
+   tex->dest_type = base | 32;
+   nir_def *narrow = base == nir_type_float ? nir_f2f16(b, &tex->def)
+                                            : nir_u2u16(b, &tex->def);
+   nir_def_rewrite_uses_after(&tex->def, narrow);
+   return true;
+}
+
+bool
+agx_metal_widen_16bit_tex(nir_shader *nir)
+{
+   return nir_shader_tex_pass(nir, widen_16bit_tex, nir_metadata_control_flow, NULL);
+}
+
 unsigned
 agx_metal_table_uniform(unsigned stage, unsigned nr_vbos)
 {

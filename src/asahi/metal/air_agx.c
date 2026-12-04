@@ -183,6 +183,7 @@ compile_one(const char *name, const void *bitcode, size_t size)
    }
 
    /* M5 samples and fetches through the heaps, as hk_compile_nir does */
+   NIR_PASS(_, nir, agx_metal_widen_16bit_tex);
    const bool indexed = agx_nir_lower_g17g_indexed_reads(nir);
 
    if (stage == MESA_SHADER_FRAGMENT) {
@@ -235,15 +236,32 @@ compile_one(const char *name, const void *bitcode, size_t size)
       .promote_constants = true,
       .promote_textures = true,
       .fs.nr_samples = stage == MESA_SHADER_FRAGMENT ? samples : 0,
+      /* M5 kernels run their preamble as a native constant program
+       * (hk_compile_nir's m5_compute_cprog) */
+      .agx3_native_cprog = stage == MESA_SHADER_COMPUTE,
    };
    struct agx_shader_part part = { 0 };
-   if (!agx_compile_shader_nir(nir, &key, &part)) {
+   bool compiled = false, cprog = false;
+   if (key.agx3_native_cprog) {
+      /* hk: a constant program can need a form the AGX3 packer does not
+       * encode; compile the kernel without one then */
+      nir_shader *attempt = nir_shader_clone(ctx, nir);
+      compiled = cprog = agx_compile_shader_nir(attempt, &key, &part);
+      if (!compiled) {
+         memset(&part, 0, sizeof(part));
+         key.agx3_native_cprog = false;
+         key.no_preamble = true;
+      }
+   }
+   if (!compiled)
+      compiled = agx_compile_shader_nir(nir, &key, &part);
+   if (!compiled) {
       printf("fail\tagx: ");
       one_line(agx_last_compile_refusal());
       putchar('\n');
    } else {
-      printf("ok\tsize=%u gprs=%u%s\n", part.info.main_size, part.info.nr_gprs,
-             indexed ? " indexed" : "");
+      printf("ok\tsize=%u gprs=%u%s%s\n", part.info.main_size, part.info.nr_gprs,
+             indexed ? " indexed" : "", cprog ? " cprog" : "");
    }
    ralloc_free(ctx);
 }

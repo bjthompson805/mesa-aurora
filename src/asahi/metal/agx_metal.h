@@ -124,6 +124,13 @@ bool agx_metal_lower_bindings(struct nir_shader *nir, const char **error);
  */
 bool agx_metal_lower_table_uniform(struct nir_shader *nir, unsigned uniform);
 
+/* Texture reads, samples and gathers into 16-bit vectors (Metal's half4
+ * reads) become 32-bit ones converted after, the only results M5's indexed
+ * texture reads take. Run after agx_preprocess_nir_m5, before
+ * agx_nir_lower_g17g_indexed_reads.
+ */
+bool agx_metal_widen_16bit_tex(struct nir_shader *nir);
+
 /* the table's uniform for a stage (a mesa_shader_stage); NR_VBOS: the
  * vertex prolog's vertex buffer count */
 unsigned agx_metal_table_uniform(unsigned stage, unsigned nr_vbos);
