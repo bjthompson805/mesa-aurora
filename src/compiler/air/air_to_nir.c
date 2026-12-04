@@ -1787,7 +1787,13 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_BASE_VERTEX: return nir_load_first_vertex(&c->b);
    case AIR_SV_BASE_INSTANCE: return nir_load_base_instance(&c->b);
    case AIR_SV_FRONT_FACING: return nir_load_front_face(&c->b, 1);
-   case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
+   /* A fragment function with a [[sample_id]] argument executes per sample
+    * (MSL spec 5.5, "Per-Fragment Function Versus Per-Sample Function"), as
+    * spirv_to_nir marks a SampleId read for Vulkan. */
+   case AIR_SV_SAMPLE_ID:
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
+         c->nir->info.fs.uses_sample_shading = true;
+      return nir_load_sample_id(&c->b);
    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
    case AIR_SV_POINT_COORD: return nir_load_point_coord(&c->b);
    case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
@@ -3579,6 +3585,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          var->data.interpolation = INTERP_MODE_SMOOTH;
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
+      /* an input with sample access: per-sample execution (MSL spec 5.5) */
+      if (var->data.sample && c->nir->info.stage == MESA_SHADER_FRAGMENT)
+         c->nir->info.fs.uses_sample_shading = true;
       if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
          add_varying(c, name, slot, air_nir_components(t), node);
       nir_def *loaded = nir_load_var(&c->b, var);
