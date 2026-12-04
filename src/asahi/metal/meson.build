@@ -33,7 +33,8 @@ executable('metal_run', files('metal_run.c',
 # one triangle on the M5 through agxdrm, drawn as Honeykrisp draws on M5
 executable('metal_draw', files('metal_draw.c',
     # Honeykrisp's M5 PBE packer and render-command helpers (no Vulkan types)
-    '../vulkan/hk_native_descriptor_pack.c', '../vulkan/hk_drm_render_core.c'),
+    '../vulkan/hk_native_descriptor_pack.c', '../vulkan/hk_drm_render_core.c',
+    '../vulkan/hk_native_sampler.c'),
   include_directories : [inc_include, inc_src, libasahi_lib_includes],
   dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h,
                   idep_libagx, idep_libagx_shaders_h, idep_agx_pack, dep_libdrm],

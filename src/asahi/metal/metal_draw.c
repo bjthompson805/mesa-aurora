@@ -70,6 +70,7 @@
 #include "asahi/layout/layout.h"
 #include "asahi/vulkan/hk_drm_render_core.h"
 #include "asahi/vulkan/hk_native_descriptor_pack.h"
+#include "asahi/vulkan/hk_native_sampler.h"
 #include "asahi/vulkan/hk_ppp_state.h"
 #include "compiler/air/nir_air.h"
 #include "compiler/glsl_types.h"
@@ -602,6 +603,33 @@ pixel_coverage(unsigned x, unsigned y)
    return d > 0;
 }
 
+/* A linear one-level 2D texture's native M5 descriptor, the fields
+ * hk_image_view.c pack_texture sets for one (as metal_run) */
+static bool
+pack_linear_2d(enum pipe_format format, uint64_t address, unsigned width,
+               unsigned height, unsigned stride_B,
+               struct hk_native_texture_descriptor *out)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+   cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+   cfg.layout = agx_translate_layout(AIL_TILING_LINEAR);
+   cfg.channels = ail_pixel_format[format].channels;
+   cfg.type = ail_pixel_format[format].type;
+   cfg.swizzle_r = agx_channel_from_pipe(desc->swizzle[0]);
+   cfg.swizzle_g = agx_channel_from_pipe(desc->swizzle[1]);
+   cfg.swizzle_b = agx_channel_from_pipe(desc->swizzle[2]);
+   cfg.swizzle_a = agx_channel_from_pipe(desc->swizzle[3]);
+   cfg.address = address;
+   cfg.width = width;
+   cfg.height = height;
+   cfg.first_level = 0;
+   cfg.last_level = 0;
+   cfg.depth = 1;
+   cfg.stride = stride_B - 16;
+   return hk_pack_native_texture(agx_chip_descriptor_generation(CHIP), out, &cfg);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -609,6 +637,7 @@ main(int argc, char **argv)
       FAIL("usage: metal_draw FILE.metallib VERTEX_FUNCTION FRAGMENT_FUNCTION");
    const bool check_flat = !strcmp(argv[3], "tri_fs_flat");
    const bool check_colour = !strcmp(argv[3], "tri_fs_colour");
+   const bool check_tex = !strcmp(argv[3], "tri_fs_tex");
 
    glsl_type_singleton_init_or_ref();
    void *ctx = ralloc_context(NULL);
@@ -634,8 +663,6 @@ main(int argc, char **argv)
    const unsigned vb_stride = 12;
    if (vs.attribs_read & ~BITFIELD64_MASK(ARRAY_SIZE(test_attribs)))
       FAIL("the vertex function reads attributes beyond the test descriptor's");
-   if (vs.indexed || fs.indexed)
-      FAIL("texture heaps are not handled (hk_cmd_buffer.c:2906-2920)");
 
    /* device and queue, as metal_run */
    struct agx_device dev = {0};
@@ -865,6 +892,68 @@ main(int argc, char **argv)
          m[AGX_METAL_DRAW_UVS_INDEX + i] = linked_varyings.slots[i];
    }
 
+   /* Texture 0 and sampler 0 of both stages, as metal_run binds them: a
+    * linear 64x64 RGBA8 texture holding (4x, 4y, 128, 255) at texel (x, y),
+    * the heaps (texture: null, ours; sampler: hk's reserved texel-fetch
+    * sampler, nearest clamped), the records with the heap indices, and
+    * hk's heap-pointer pair (hk_device.c:161-180) */
+   uint64_t heap_pointers_va = 0;
+   if (vs.indexed || fs.indexed) {
+      const unsigned gen = agx_chip_descriptor_generation(CHIP);
+      const unsigned sampler_size = agx_chip_sampler_heap_element_size(CHIP);
+      void *tex_map, *theap_map, *sheap_map;
+      struct agx_bo *tex = bo_new(&dev, W * H * 4, 4096, 0, "metal_draw texture", &tex_map);
+      struct agx_bo *theap = bo_new(&dev, 2 * HK_TEXTURE_DESCRIPTOR_AGX3_SIZE, 64, 0,
+                                    "metal_draw texture heap", &theap_map);
+      struct agx_bo *sheap = bo_new(&dev, 2 * sampler_size, 64, 0,
+                                    "metal_draw sampler heap", &sheap_map);
+      if (!tex || !theap || !sheap || !sampler_size)
+         FAIL("texture allocation failed");
+      for (unsigned y = 0; y < H; ++y) {
+         for (unsigned x = 0; x < W; ++x) {
+            const uint8_t texel[4] = {4 * x, 4 * y, 128, 255};
+            memcpy((uint8_t *)tex_map + (y * W + x) * 4, texel, 4);
+         }
+      }
+      struct hk_native_texture_descriptor tdesc[2];
+      if (!hk_set_null_native_texture(gen, &tdesc[0]) ||
+          !pack_linear_2d(PIPE_FORMAT_R8G8B8A8_UNORM, tex->va->addr, W, H, W * 4,
+                          &tdesc[1]))
+         FAIL("texture descriptor");
+      memcpy(theap_map, tdesc, sizeof(tdesc));
+      struct hk_native_sampler_descriptor sdesc[2];
+      const struct hk_native_sampler_state nearest = {
+         .maximum_lod = 1000.0f,
+         .maximum_anisotropy = 1,
+         .magnify = AGX_FILTER_NEAREST,
+         .minify = AGX_FILTER_NEAREST,
+         .mip_filter = AGX_MIP_FILTER_NONE,
+         .wrap_s = AGX_WRAP_CLAMP_TO_EDGE,
+         .wrap_t = AGX_WRAP_CLAMP_TO_EDGE,
+         .wrap_r = AGX_WRAP_CLAMP_TO_EDGE,
+      };
+      if (!hk_pack_native_txf_sampler(CHIP, &sdesc[0]) ||
+          !hk_pack_native_sampler(CHIP, &sdesc[1], &nearest))
+         FAIL("sampler descriptor");
+      memcpy(sheap_map, &sdesc[0], sampler_size);
+      memcpy((uint8_t *)sheap_map + sampler_size, &sdesc[1], sampler_size);
+      for (unsigned t = 0; t < 2; ++t) {
+         uint8_t *rec = (uint8_t *)tables[t] + AGX_METAL_TEXTURES_OFFSET;
+         memcpy(rec + AGX_METAL_TEXTURE_DESCRIPTOR, &tdesc[1], sizeof(tdesc[1]));
+         const uint32_t heap_index = 1;
+         memcpy(rec + 64, &heap_index, 4); /* storage heap index */
+         memcpy(rec + 68, &heap_index, 4); /* sampled heap index */
+         uint8_t *srec = (uint8_t *)tables[t] + AGX_METAL_SAMPLERS_OFFSET;
+         memcpy(srec, &sdesc[1], 8);
+         const uint16_t sampler_index = 1;
+         memcpy(srec + AGX_METAL_SAMPLER_HEAP_INDEX, &sampler_index, 2);
+      }
+      const uint64_t pointers[2] = {theap->va->addr, sheap->va->addr};
+      heap_pointers_va = arena_upload(&data, pointers, sizeof(pointers), 8);
+      if (!heap_pointers_va)
+         FAIL("out of memory");
+   }
+
    /* the coefficient bindings: hk_cmd_draw.c:11421-11462 */
    uint64_t varyings = 0;
    bool generate_primitive_id = false;
@@ -895,6 +984,13 @@ main(int argc, char **argv)
    const uint64_t fs_table_ptr_va = arena_upload(&data, &fs_table_ptr, 8, 8);
    struct agx3_ioto_uniform_range vs_ranges[8], fs_ranges[8];
    size_t vs_count = 0, fs_count = 0;
+   /* 2906-2920: the heaps' pair at half 0 for a shader reading through them */
+   if (vs.indexed)
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         AGX_METAL_TEXTURE_HEAP_UNIFORM, 8, heap_pointers_va};
+   if (fs.indexed)
+      fs_ranges[fs_count++] = (struct agx3_ioto_uniform_range){
+         AGX_METAL_TEXTURE_HEAP_UNIFORM, 8, heap_pointers_va};
    if (vs.nr_vbos) {
       /* The vertex buffer: tri_vs's triangle, red, green, blue. Each
        * attribute slot's base and clamp as hk computes them
@@ -1530,6 +1626,10 @@ main(int argc, char **argv)
             ok = true;
             for (unsigned c = 0; c < 4; ++c)
                ok &= abs((int)p[c] - (int)lroundf(want[c] * 255)) <= 1;
+         } else if (check_tex) {
+            /* the texel under the pixel, nearest */
+            const uint8_t want[4] = {4 * x, 4 * y, 128, 255};
+            ok = !memcmp(p, want, 4);
          } else {
             ok = memcmp(p, clear_rgba, 4) != 0; /* covered: not the clear colour */
          }
@@ -1540,6 +1640,7 @@ main(int argc, char **argv)
       }
    }
    printf("%s: %u of %u pixels wrong (%s)\n", bad ? "FAIL" : "PASS", bad, checked,
-          check_flat || check_colour ? "colour and coverage" : "coverage only");
+          check_flat || check_colour || check_tex ? "colour and coverage"
+                                                  : "coverage only");
    return bad ? 1 : 0;
 }
