@@ -132,6 +132,7 @@ namespace {
          bool acquired = false; /* handed out, not presented or dropped */
          bool busy = false;     /* attached; the compositor has not released it */
          bool retired = false;  /* of an older size or format: freed once idle */
+         std::chrono::steady_clock::time_point acquiredAt; /* INDIUM_KIT_STATS */
       };
 
       bool supported(Indium::PixelFormat format) const;
@@ -143,7 +144,7 @@ namespace {
       void reapRetired();
       /* reads and dispatches the layer's queue for up to TIMEOUT_MS; false
        * when the connection failed */
-      bool dispatch(int timeoutMs);
+      bool dispatch(std::unique_lock<std::mutex> &lock, int timeoutMs);
 
       std::shared_ptr<Device> _device;
       VkSurfaceKHR _surface;
@@ -165,6 +166,9 @@ namespace {
       bool _dirty = true;
       std::vector<std::unique_ptr<Image>> _images;
       std::vector<std::unique_ptr<Image>> _retired;
+
+      /* INDIUM_KIT_STATS: what the last wait was for */
+      std::string _waitWhy;
 
       /* the buffer params' answer (createImages) */
       struct wl_buffer *_created = nullptr;
@@ -242,9 +246,24 @@ void KitLayer::failed(void *data, struct zwp_linux_buffer_params_v1 *) {
    self->_answered = true;
 }
 
+/* INDIUM_KIT_STATS (set: log waits over 20 ms, late presents, and a
+ * timeline of commits, releases and polls) */
+static bool statsOn() {
+   static const bool on = getenv("INDIUM_KIT_STATS") != nullptr;
+   return on;
+}
+
+/* milliseconds of the steady clock, for the timeline */
+static long long statsNow() {
+   return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count() % 100000;
+}
+
 void KitLayer::release(void *data, struct wl_buffer *) {
    auto *image = static_cast<Image *>(data);
    image->busy = false;
+   if (statsOn())
+      log("CAMetalLayer: %lld release %p", statsNow(), (void *)image);
 }
 
 void KitLayer::frameDone(void *data, struct wl_callback *callback, uint32_t) {
@@ -408,24 +427,34 @@ bool KitLayer::createImages() {
    return true;
 }
 
-bool KitLayer::dispatch(int timeoutMs) {
+/* LOCK (the layer's mutex, held) is let go while waiting for the
+ * connection: present(), on a command buffer's completion thread, takes it,
+ * and the compositor releases a buffer only once a newer one is attached,
+ * so waiting with it held stalls until the timeout. The listeners run with
+ * it held (wl_display_dispatch_queue_pending). */
+bool KitLayer::dispatch(std::unique_lock<std::mutex> &lock, int timeoutMs) {
    struct wl_display *display = _surface->display;
-   while (wl_display_prepare_read_queue(display, _queue) != 0) {
-      if (wl_display_dispatch_queue_pending(display, _queue) < 0)
-         return false;
-   }
+   /* Events another thread read for this queue (the application's own
+    * reading of the connection) are dispatched and the caller looks again,
+    * without waiting for more */
+   if (wl_display_prepare_read_queue(display, _queue) != 0)
+      return wl_display_dispatch_queue_pending(display, _queue) >= 0;
    if (wl_display_flush(display) < 0 && errno != EAGAIN) {
       wl_display_cancel_read(display);
       return false;
    }
    struct pollfd pfd = { wl_display_get_fd(display), POLLIN, 0 };
+   lock.unlock();
+   const long long t0 = statsNow();
    const int ready = poll(&pfd, 1, timeoutMs);
-   if (ready > 0) {
-      if (wl_display_read_events(display) < 0)
-         return false;
-   } else {
-      wl_display_cancel_read(display);
-   }
+   const long long t1 = statsNow();
+   const int read = ready > 0 ? wl_display_read_events(display) : (wl_display_cancel_read(display), 0);
+   if (statsOn())
+      log("CAMetalLayer: %lld poll %d ms -> %d after %lld ms, read %d after %lld ms", t0, timeoutMs, ready,
+          t1 - t0, read, statsNow() - t1);
+   lock.lock();
+   if (read < 0)
+      return false;
    return wl_display_dispatch_queue_pending(display, _queue) >= 0;
 }
 
@@ -440,7 +469,7 @@ std::shared_ptr<IndiumKit::Drawable> KitLayer::nextDrawable(uint64_t timeoutNano
     * stop for it) */
    const auto frameDeadline = std::min(deadline, start + std::chrono::milliseconds(100));
 
-   std::lock_guard<std::mutex> lock(_mutex);
+   std::unique_lock<std::mutex> lock(_mutex);
    if (_broken)
       return nullptr;
    reapRetired();
@@ -461,15 +490,24 @@ std::shared_ptr<IndiumKit::Drawable> KitLayer::nextDrawable(uint64_t timeoutNano
          for (auto &image : _images) {
             if (!image->acquired && !image->busy) {
                image->acquired = true;
+               image->acquiredAt = now;
+               const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+               if (statsOn() && waited > 20)
+                  log("CAMetalLayer: nextDrawable waited %lld ms (%s)", (long long)waited, _waitWhy.c_str());
                return std::make_shared<KitDrawable>(shared_from_this(), image.get(), image->texture);
             }
          }
+      }
+      if (statsOn()) {
+         _waitWhy = frameWait ? "frame callback" : "images";
+         for (auto &image : _images)
+            _waitWhy += image->acquired ? " A" : image->busy ? " B" : " -";
       }
       if (now >= deadline)
          return nullptr;
       const auto until = frameWait ? frameDeadline : deadline;
       const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
-      if (!dispatch(int(std::min<long long>(std::max<long long>(left, 1), 1000)))) {
+      if (!dispatch(lock, int(std::min<long long>(std::max<long long>(left, 1), 1000)))) {
          log("CAMetalLayer: the Wayland connection failed");
          _broken = true;
          return nullptr;
@@ -485,13 +523,22 @@ bool KitLayer::present(const void *token) {
       return false;
    Image &image = *found;
    image.acquired = false;
+   if (statsOn()) {
+      const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
+         std::chrono::steady_clock::now() - image.acquiredAt).count();
+      if (held > 50)
+         log("CAMetalLayer: presented %lld ms after the drawable was handed out", (long long)held);
+   }
    if (_broken)
       return false;
    wl_surface_attach(_surfaceWrapper, image.buffer, 0, 0);
+   /* the whole buffer, by its size (a compositor may clip an INT32_MAX
+    * rectangle into nothing) */
+   const int32_t w = int32_t(image.texture->width()), h = int32_t(image.texture->height());
    if (wl_proxy_get_version(reinterpret_cast<struct wl_proxy *>(_surfaceWrapper)) >= 4)
-      wl_surface_damage_buffer(_surfaceWrapper, 0, 0, INT32_MAX, INT32_MAX);
+      wl_surface_damage_buffer(_surfaceWrapper, 0, 0, w, h);
    else
-      wl_surface_damage(_surfaceWrapper, 0, 0, INT32_MAX, INT32_MAX);
+      wl_surface_damage(_surfaceWrapper, 0, 0, w, h);
    if (_displaySync) {
       if (_frame)
          wl_callback_destroy(_frame);
@@ -500,6 +547,8 @@ bool KitLayer::present(const void *token) {
    }
    wl_surface_commit(_surfaceWrapper);
    image.busy = true;
+   if (statsOn())
+      log("CAMetalLayer: %lld commit %p", statsNow(), (void *)&image);
    if (wl_display_flush(_surface->display) < 0 && errno != EAGAIN) {
       _broken = true;
       return false;

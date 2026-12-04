@@ -30,8 +30,14 @@
 #include <thread>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 namespace {
    struct wl_compositor *compositor;
+   struct wl_subcompositor *subcompositor;
+   struct wl_shm *shm;
    struct xdg_wm_base *wmBase;
    bool configured;
    const unsigned W = 320, H = 240;
@@ -39,8 +45,34 @@ namespace {
    void global(void *, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
       if (!std::strcmp(interface, wl_compositor_interface.name))
          compositor = static_cast<struct wl_compositor *>(wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 4u)));
+      else if (!std::strcmp(interface, wl_subcompositor_interface.name))
+         subcompositor = static_cast<struct wl_subcompositor *>(wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
+      else if (!std::strcmp(interface, wl_shm_interface.name))
+         shm = static_cast<struct wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
       else if (!std::strcmp(interface, xdg_wm_base_interface.name))
          wmBase = static_cast<struct xdg_wm_base *>(wl_registry_bind(registry, name, &xdg_wm_base_interface, 1));
+   }
+
+   /* a grey W x H wl_shm buffer, for the parent surface of --sub */
+   struct wl_buffer *greyBuffer() {
+      const size_t size = size_t(W) * H * 4;
+      /* named and unlinked at once: Darwin has no SHM_ANON */
+      char name[32];
+      std::snprintf(name, sizeof(name), "/kit_test.%d", int(getpid()));
+      int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+      shm_unlink(name);
+      if (fd < 0 || ftruncate(fd, off_t(size)) != 0)
+         return nullptr;
+      void *map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (map == MAP_FAILED)
+         return nullptr;
+      std::memset(map, 0x80, size);
+      munmap(map, size);
+      struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, int32_t(size));
+      struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, W, H, W * 4, WL_SHM_FORMAT_XRGB8888);
+      wl_shm_pool_destroy(pool);
+      close(fd);
+      return buffer;
    }
    void globalRemove(void *, struct wl_registry *, uint32_t) {}
    const struct wl_registry_listener registryListener = { global, globalRemove };
@@ -60,13 +92,23 @@ namespace {
 }
 
 int main(int argc, char **argv) {
-   if (argc < 2) {
-      std::fprintf(stderr, "usage: kit_test TRITEST.metallib [FRAMES [HOLD]]\n");
+   bool sub = false, nosync = false;
+   std::vector<const char *> args;
+   for (int i = 1; i < argc; i++) {
+      if (!std::strcmp(argv[i], "--sub"))
+         sub = true;
+      else if (!std::strcmp(argv[i], "--nosync"))
+         nosync = true;
+      else
+         args.push_back(argv[i]);
+   }
+   if (args.empty()) {
+      std::fprintf(stderr, "usage: kit_test [--sub] [--nosync] TRITEST.metallib [FRAMES [HOLD]]\n");
       return 2;
    }
-   const unsigned frames = argc > 2 ? unsigned(std::atoi(argv[2])) : 120;
-   const unsigned hold = argc > 3 ? unsigned(std::atoi(argv[3])) : 0;
-   std::ifstream file(argv[1], std::ios::binary);
+   const unsigned frames = args.size() > 1 ? unsigned(std::atoi(args[1])) : 120;
+   const unsigned hold = args.size() > 2 ? unsigned(std::atoi(args[2])) : 0;
+   std::ifstream file(args[0], std::ios::binary);
    std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
    struct wl_display *display = wl_display_connect(nullptr);
@@ -93,6 +135,25 @@ int main(int argc, char **argv) {
    while (!configured && wl_display_dispatch(display) >= 0) {
    }
 
+   /* --sub: the layer on a desynchronized subsurface of the window, whose
+    * own surface shows a grey wl_shm buffer (as cocotron's Wayland backend
+    * gives a CAMetalLayer its surface) */
+   struct wl_surface *target = surface;
+   if (sub) {
+      if (!subcompositor || !shm) {
+         std::printf("FAIL: no wl_subcompositor or wl_shm\n");
+         return 1;
+      }
+      wl_surface_attach(surface, greyBuffer(), 0, 0);
+      wl_surface_damage(surface, 0, 0, W, H);
+      target = wl_compositor_create_surface(compositor);
+      struct wl_subsurface *subsurface = wl_subcompositor_get_subsurface(subcompositor, target, surface);
+      wl_subsurface_set_desync(subsurface);
+      wl_subsurface_set_position(subsurface, 0, 0);
+      wl_surface_commit(surface);
+      wl_display_roundtrip(display);
+   }
+
    Indium::init();
    auto device = Indium::createSystemDefaultDevice();
    auto library = device ? device->newLibrary(bytes.data(), bytes.size()) : nullptr;
@@ -114,7 +175,7 @@ int main(int argc, char **argv) {
    auto pipeline = device->newRenderPipelineState(d);
    auto queue = device->newCommandQueue();
 
-   VkSurfaceKHR vkSurface = IndiumKit::createWaylandSurface(display, surface);
+   VkSurfaceKHR vkSurface = IndiumKit::createWaylandSurface(display, target);
    if (!pipeline || !IndiumKit::canPresent(device, vkSurface)) {
       std::printf("FAIL: no pipeline, or the device cannot present\n");
       return 1;
@@ -125,8 +186,9 @@ int main(int argc, char **argv) {
       IndiumKit::destroySurface(vkSurface);
       return 1;
    }
-   std::printf("layer: %zux%zu, pixel format %zu\n", layer->framebufferWidth(), layer->framebufferHeight(),
-               size_t(layer->pixelFormat()));
+   layer->setDisplaySyncEnabled(!nosync);
+   std::printf("layer: %zux%zu, pixel format %zu%s%s\n", layer->framebufferWidth(), layer->framebufferHeight(),
+               size_t(layer->pixelFormat()), sub ? ", on a subsurface" : "", nosync ? ", no display sync" : "");
 
    std::atomic<unsigned> presented { 0 }, refused { 0 };
    unsigned acquired = 0;
