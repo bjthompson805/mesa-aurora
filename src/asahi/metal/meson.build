@@ -1,0 +1,20 @@
+# Copyright 2026 the m5-metal authors
+# SPDX-License-Identifier: MIT
+
+# Metal on AGX: the argument-table binding pass, and air_agx, the offline
+# AIR -> M5 machine code tool (m5-metal branch).
+
+libasahi_metal = static_library(
+  'asahi_metal',
+  files('agx_metal_lower.c'),
+  include_directories : [inc_include, inc_src, inc_asahi],
+  dependencies : [idep_nir, idep_mesautil],
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)
+
+executable('air_agx', files('air_agx.c'),
+  include_directories : [inc_include, inc_src, inc_asahi],
+  dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h],
+  link_with : [libasahi_metal, libasahi_compiler, libasahi_lib],
+  build_by_default : false)

@@ -1,0 +1,279 @@
+/*
+ * Copyright 2026 the m5-metal authors
+ * SPDX-License-Identifier: MIT
+ *
+ * agx_metal_lower_bindings: the AIR front end's Metal-indexed resource
+ * accesses, bound to the per-stage argument table (agx_metal.h), descriptor
+ * set 0 until agx_metal_lower_table_uniform.
+ *
+ *   load_ubo / load_ssbo / store_ssbo / ssbo_atomic(_swap) / get_ssbo_size
+ *      (Metal buffer index, byte offset)
+ *         -> the slot's address from the table, then a global access
+ *   load_constant (byte offset)
+ *         -> the constant data's address from the table, then a global load
+ *   tex (texture_index [+ texture_offset], sampler_index)
+ *         -> bindless_image_agx on the texture's record and
+ *            bindless_sampler_agx on the sampler's, as Honeykrisp's
+ *            hk_nir_lower_descriptors makes them
+ *   image_* (Metal texture index)
+ *         -> bindless_image_* on the record's texture descriptor (reads,
+ *            queries) or PBE (writes, atomics), as hk's lower_image_intrin
+ *
+ * Unchecked by design: Metal does not bounds-check buffer accesses unless
+ * asked to, and neither does this (our choice; a debug option can add it).
+ */
+
+#include "agx_metal.h"
+
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+
+#define TABLE_SET 0
+
+struct lower_ctx {
+   const char *error;
+};
+
+static nir_def *
+table_base(nir_builder *b)
+{
+   return nir_load_descriptor_set_agx(b, TABLE_SET);
+}
+
+/* COMPS x BITS at a byte offset (32-bit) into the table */
+static nir_def *
+table_load(nir_builder *b, unsigned comps, unsigned bits, nir_def *offset,
+           unsigned align)
+{
+   nir_def *addr = nir_iadd(b, table_base(b), nir_u2u64(b, offset));
+   return nir_load_global_constant(b, comps, bits, addr, .align_mul = align,
+                                   .access = ACCESS_CAN_REORDER);
+}
+
+static nir_def *
+slot_offset(nir_builder *b, nir_def *index, unsigned base, unsigned stride)
+{
+   return nir_iadd_imm(b, nir_imul_imm(b, nir_u2u32(b, index), stride), base);
+}
+
+/* the address of byte OFFSET of Metal buffer INDEX */
+static nir_def *
+buffer_address(nir_builder *b, nir_def *index, nir_def *offset)
+{
+   nir_def *slot = table_load(b, 1, 64,
+                              slot_offset(b, index, AGX_METAL_BUFFERS_OFFSET,
+                                          AGX_METAL_BUFFER_STRIDE), 8);
+   return nir_iadd(b, slot, nir_u2u64(b, offset));
+}
+
+/* texture INDEX's record, at its texture descriptor or its PBE */
+static nir_def *
+texture_handle(nir_builder *b, nir_def *index, unsigned part)
+{
+   return nir_bindless_image_agx(
+      b, nir_iadd_imm(b, slot_offset(b, index, AGX_METAL_TEXTURES_OFFSET,
+                                     AGX_METAL_TEXTURE_STRIDE), part),
+      .desc_set = TABLE_SET);
+}
+
+/* sampler INDEX's block and its heap index */
+static nir_def *
+sampler_handle(nir_builder *b, nir_def *index)
+{
+   nir_def *offs =
+      slot_offset(b, index, AGX_METAL_SAMPLERS_OFFSET, AGX_METAL_SAMPLER_STRIDE);
+   nir_def *heap_index =
+      table_load(b, 1, 16, nir_iadd_imm(b, offs, AGX_METAL_SAMPLER_HEAP_INDEX), 2);
+   return nir_bindless_sampler_agx(b, offs, heap_index, .desc_set = TABLE_SET);
+}
+
+static bool
+lower_tex(nir_builder *b, nir_tex_instr *tex)
+{
+   b->cursor = nir_before_instr(&tex->instr);
+
+   if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+      return false;
+
+   /* Metal's index, plus the run-time one of a texture picked out of a local
+    * array (air_to_nir's texture_offset) */
+   nir_def *tindex = nir_imm_int(b, tex->texture_index);
+   const int toff = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+   if (toff >= 0) {
+      tindex = nir_iadd(b, tindex, nir_u2u32(b, tex->src[toff].src.ssa));
+      nir_tex_instr_remove_src(tex, toff);
+   }
+   nir_tex_instr_add_src(tex, nir_tex_src_texture_handle,
+                         texture_handle(b, tindex, AGX_METAL_TEXTURE_DESCRIPTOR));
+   tex->texture_index = 0;
+
+   if (nir_tex_instr_need_sampler(tex)) {
+      nir_def *sindex = nir_imm_int(b, tex->sampler_index);
+      const int soff = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
+      if (soff >= 0) {
+         sindex = nir_iadd(b, sindex, nir_u2u32(b, tex->src[soff].src.ssa));
+         nir_tex_instr_remove_src(tex, soff);
+      }
+      nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, sampler_handle(b, sindex));
+      tex->sampler_index = 0;
+   }
+   return true;
+}
+
+static bool
+lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, struct lower_ctx *ctx)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *rep = NULL;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo: {
+      nir_def *addr = buffer_address(b, intr->src[0].ssa, intr->src[1].ssa);
+      rep = nir_load_global_constant(b, intr->def.num_components, intr->def.bit_size,
+                                     addr, .align_mul = nir_intrinsic_align_mul(intr),
+                                     .align_offset = nir_intrinsic_align_offset(intr),
+                                     .access = nir_intrinsic_access(intr) |
+                                               ACCESS_CAN_REORDER);
+      break;
+   }
+   case nir_intrinsic_load_ssbo: {
+      nir_def *addr = buffer_address(b, intr->src[0].ssa, intr->src[1].ssa);
+      rep = nir_load_global(b, intr->def.num_components, intr->def.bit_size, addr,
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr),
+                            .access = nir_intrinsic_access(intr));
+      break;
+   }
+   case nir_intrinsic_store_ssbo: {
+      nir_def *addr = buffer_address(b, intr->src[1].ssa, intr->src[2].ssa);
+      nir_store_global(b, intr->src[0].ssa, addr,
+                       .write_mask = nir_intrinsic_write_mask(intr),
+                       .align_mul = nir_intrinsic_align_mul(intr),
+                       .align_offset = nir_intrinsic_align_offset(intr),
+                       .access = nir_intrinsic_access(intr));
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   case nir_intrinsic_ssbo_atomic: {
+      nir_def *addr = buffer_address(b, intr->src[0].ssa, intr->src[1].ssa);
+      rep = nir_global_atomic(b, intr->def.bit_size, addr, intr->src[2].ssa,
+                              .atomic_op = nir_intrinsic_atomic_op(intr),
+                              .access = nir_intrinsic_access(intr));
+      break;
+   }
+   case nir_intrinsic_ssbo_atomic_swap: {
+      nir_def *addr = buffer_address(b, intr->src[0].ssa, intr->src[1].ssa);
+      rep = nir_global_atomic_swap(b, intr->def.bit_size, addr, intr->src[2].ssa,
+                                   intr->src[3].ssa,
+                                   .atomic_op = nir_intrinsic_atomic_op(intr),
+                                   .access = nir_intrinsic_access(intr));
+      break;
+   }
+   case nir_intrinsic_get_ssbo_size: {
+      nir_def *offs = nir_iadd_imm(b, slot_offset(b, intr->src[0].ssa,
+                                                  AGX_METAL_BUFFERS_OFFSET,
+                                                  AGX_METAL_BUFFER_STRIDE), 8);
+      rep = nir_u2uN(b, table_load(b, 1, 32, offs, 4), intr->def.bit_size);
+      break;
+   }
+   case nir_intrinsic_load_constant: {
+      nir_def *data = table_load(b, 1, 64, nir_imm_int(b, AGX_METAL_CONSTANT_DATA_OFFSET), 8);
+      nir_def *off = nir_iadd_imm(b, nir_u2u32(b, intr->src[0].ssa), nir_intrinsic_base(intr));
+      rep = nir_load_global_constant(b, intr->def.num_components, intr->def.bit_size,
+                                     nir_iadd(b, data, nir_u2u64(b, off)),
+                                     .align_mul = nir_intrinsic_align_mul(intr),
+                                     .align_offset = nir_intrinsic_align_offset(intr),
+                                     .access = ACCESS_CAN_REORDER);
+      break;
+   }
+   /* reads and queries use the texture descriptor, writes and atomics the PBE
+    * (hk_nir_lower_descriptors.c, lower_image_intrin) */
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_samples:
+      nir_rewrite_image_intrinsic(intr,
+                                  texture_handle(b, intr->src[0].ssa,
+                                                 AGX_METAL_TEXTURE_DESCRIPTOR),
+                                  nir_image_intrinsic_type_bindless);
+      return true;
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+      nir_rewrite_image_intrinsic(intr,
+                                  texture_handle(b, intr->src[0].ssa,
+                                                 AGX_METAL_TEXTURE_PBE),
+                                  nir_image_intrinsic_type_bindless);
+      return true;
+   case nir_intrinsic_image_levels:
+      /* not one nir_rewrite_image_intrinsic converts */
+      rep = nir_bindless_image_levels(b, intr->def.bit_size,
+                                      texture_handle(b, intr->src[0].ssa,
+                                                     AGX_METAL_TEXTURE_DESCRIPTOR),
+                                      .image_dim = nir_intrinsic_image_dim(intr),
+                                      .image_array = nir_intrinsic_image_array(intr),
+                                      .format = nir_intrinsic_format(intr),
+                                      .access = nir_intrinsic_access(intr));
+      break;
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, rep);
+   return true;
+}
+
+static bool
+lower_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   switch (instr->type) {
+   case nir_instr_type_tex:
+      return lower_tex(b, nir_instr_as_tex(instr));
+   case nir_instr_type_intrinsic:
+      return lower_intrinsic(b, nir_instr_as_intrinsic(instr), data);
+   default:
+      return false;
+   }
+}
+
+bool
+agx_metal_lower_bindings(nir_shader *nir, const char **error)
+{
+   struct lower_ctx ctx = { 0 };
+
+   nir_shader_instructions_pass(nir, lower_instr, nir_metadata_control_flow, &ctx);
+   if (ctx.error) {
+      *error = ctx.error;
+      return false;
+   }
+   return true;
+}
+
+/* hk_shader.c lower_uniforms, for one set */
+static bool
+lower_table_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+       intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+      /* a 64-bit index is a heap index from agx_nir_lower_g17g_indexed_reads,
+       * whose desc_set 0 is the texture heap, not this table */
+      if (nir_intrinsic_desc_set(intr) != TABLE_SET ||
+          intr->src[0].ssa->bit_size != 32)
+         return false;
+      nir_intrinsic_set_desc_set(intr, AGX_METAL_TABLE_UNIFORM);
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_load_descriptor_set_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_load_preamble(b, 1, 64, .base = AGX_METAL_TABLE_UNIFORM));
+   return true;
+}
+
+bool
+agx_metal_lower_table_uniform(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, lower_table_uniform,
+                                     nir_metadata_control_flow, NULL);
+}

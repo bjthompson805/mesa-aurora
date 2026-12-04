@@ -32,6 +32,11 @@ elif dep_iokit.found()
    subdir('lib')
 endif
 
+# Metal on AGX (m5-metal): needs the compiler and lib above
+if with_gallium_asahi or with_asahi_vk
+   subdir('metal')
+endif
+
 if with_asahi_vk
    subdir('vulkan')
 endif
