@@ -178,7 +178,7 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
       NIR_PASS(_, nir, agx_nir_lower_default_layer);
       NIR_PASS(_, nir, agx_nir_lower_uvs, &out->uvs, true, false, -1);
    }
-   if (graphics && !agx_metal_lower_draw_sysvals(nir, nr_vbos, &err)) {
+   if (!agx_metal_lower_draw_sysvals(nir, nr_vbos, &err)) {
       ralloc_free(ctx);
       return fail(memctx, why, "draw values", err);
    }

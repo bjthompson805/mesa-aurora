@@ -15,8 +15,8 @@
  * take (agx_g17p_rt0_tile_layout_supported, as Honeykrisp), an optional
  * Depth32Float and/or S8 stencil attachment, 1, 2 or 4 samples with
  * end-of-tile colour resolves, blend constants, any number of
- * draws, indexed or not, instanced. Anything else is refused with a reason,
- * never approximated.
+ * draws, indexed or not, instanced, direct or indirect. Anything else is
+ * refused with a reason, never approximated.
  */
 
 #ifndef AGX_METAL_RENDER_H
@@ -231,6 +231,13 @@ struct agx_metal_draw {
    uint32_t index_buffer_size;
    uint32_t index_count;
    int32_t base_vertex;
+   /* an indirect draw: the GPU address, 4-byte aligned, of its
+    * MTLDrawPrimitivesIndirectArguments or, indexed,
+    * MTLDrawIndexedPrimitivesIndirectArguments (Vulkan's
+    * VkDraw[Indexed]IndirectCommand field for field), read by the GPU when
+    * the draw runs; the counts, starts and bases above are then unused. 0: a
+    * direct draw. */
+   uint64_t indirect;
 };
 
 struct agx_metal_pass;

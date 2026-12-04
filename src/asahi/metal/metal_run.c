@@ -15,8 +15,12 @@
  *
  *   MUL,ADD   out[i] = i * MUL + ADD
  *   rev64     each group of 64 reversed: out[i] = (i & ~63) + 63 - (i & 63)
+ *   grid      out[i] = i + 1000 * threadgroups + 1000000 * threads (grid_size)
  *
  * METAL_RUN_NO_CPROG=1 compiles the kernel without a constant program.
+ * METAL_RUN_INDIRECT=1 launches it indirectly: the threadgroup counts
+ * {N/64, 1, 1} in GPU memory, read by the GPU (dispatchThreadgroups:
+ * indirectBuffer:).
  *
  * usage: metal_run FILE.metallib FUNCTION N [CHECK]
  */
@@ -113,13 +117,16 @@ int
 main(int argc, char **argv)
 {
    if (argc != 4 && argc != 5)
-      FAIL("usage: metal_run FILE.metallib FUNCTION N [MUL,ADD | rev64]");
+      FAIL("usage: metal_run FILE.metallib FUNCTION N [MUL,ADD | rev64 | grid]");
    const unsigned n = strtoul(argv[3], NULL, 0);
    const bool check = argc == 5;
    const bool rev64 = check && !strcmp(argv[4], "rev64");
+   const bool grid = check && !strcmp(argv[4], "grid");
    uint32_t mul = 0, add = 0;
-   if (check && !rev64 && sscanf(argv[4], "%u,%u", &mul, &add) != 2)
-      FAIL("CHECK is MUL,ADD or rev64");
+   if (check && !rev64 && !grid && sscanf(argv[4], "%u,%u", &mul, &add) != 2)
+      FAIL("CHECK is MUL,ADD, rev64 or grid");
+   const char *ind = getenv("METAL_RUN_INDIRECT");
+   const bool indirect = ind && *ind == '1';
    if (!n || n % LOCAL)
       FAIL("N must be a nonzero multiple of %u", LOCAL);
 
@@ -190,6 +197,10 @@ main(int argc, char **argv)
       FAIL("buffer allocation failed");
    ((uint32_t *)k_map)[0] = 5;
    ((uint32_t *)k_map)[1] = 11;
+   /* the indirect arguments, past buffer 2's 8 bytes */
+   ((uint32_t *)k_map)[4] = n / LOCAL;
+   ((uint32_t *)k_map)[5] = 1;
+   ((uint32_t *)k_map)[6] = 1;
 
    for (unsigned i = 0; i < n; i++) {
       ((uint32_t *)in_map)[i] = i;
@@ -273,10 +284,12 @@ main(int argc, char **argv)
     * groups of LOCAL, the stream terminator (agx_metal_dispatch.h) */
    const struct agx_metal_launch launch = {
       .table_va = table_bo->va->addr,
+      .table = table_map,
       .texture_heap_va = theap_bo->va->addr,
       .sampler_heap_va = sheap_bo->va->addr,
       .grid = { n, 1, 1 },
       .threads_per_threadgroup = { LOCAL, 1, 1 },
+      .indirect_va = indirect ? k_bo->va->addr + 16 : 0,
       .uniforms = uni_map,
       .uniforms_va = uni_bo->va->addr,
       .program = program_map,
@@ -311,7 +324,9 @@ main(int argc, char **argv)
    const uint32_t *out = out_map;
    unsigned bad = 0;
    for (unsigned i = 0; check && i < n; i++) {
-      const uint32_t want = rev64 ? (i & ~63u) + 63 - (i & 63) : i * mul + add;
+      const uint32_t want = rev64  ? (i & ~63u) + 63 - (i & 63)
+                            : grid ? i + 1000 * (n / LOCAL) + 1000000 * n
+                                   : i * mul + add;
       if (out[i] != want && bad++ < 8)
          printf("out[%u] = %#x, expected %#x\n", i, out[i], want);
    }

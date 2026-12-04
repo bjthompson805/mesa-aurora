@@ -367,6 +367,19 @@ lower_draw_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       rep = nir_u2uN(b, val, intr->def.bit_size);
       break;
    }
+   /* hk_nir_lower_descriptors.c: the counts through cs.group_count_addr */
+   case nir_intrinsic_load_num_workgroups: {
+      if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
+         ctx->error = "threadgroups_per_grid outside a kernel";
+         return false;
+      }
+      nir_def *grid = table_load(b, 1, 64, nir_imm_int(b, AGX_METAL_GRID_OFFSET), 8);
+      nir_def *val = nir_load_global_constant(b, 3, 32, grid, .align_mul = 4,
+                                              .access = ACCESS_CAN_REORDER |
+                                                        ACCESS_CAN_SPECULATE);
+      rep = nir_u2uN(b, val, intr->def.bit_size);
+      break;
+   }
    default:
       return false;
    }

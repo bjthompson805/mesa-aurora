@@ -573,7 +573,8 @@ void ComputeCommandEncoder::sampleCounters(const std::shared_ptr<Indium::Counter
     * makes none (Device::newCounterSampleBuffer) */
 }
 
-void ComputeCommandEncoder::record(Indium::Size grid, Indium::Size threads, bool inThreadgroups, const char *method) {
+void ComputeCommandEncoder::record(Indium::Size grid, Indium::Size threads, bool inThreadgroups, const char *method,
+                                   uint64_t indirect) {
    if (_ended) {
       log("%s: the encoder has ended", method);
       return;
@@ -619,6 +620,7 @@ void ComputeCommandEncoder::record(Indium::Size grid, Indium::Size threads, bool
       d.threads[i] = uint32_t(t[i]);
    }
    d.inThreadgroups = inThreadgroups;
+   d.indirect = indirect;
    _dispatches.push_back(std::move(d));
    for (const auto &buffer : _buffers) {
       if (buffer)
@@ -656,8 +658,22 @@ void ComputeCommandEncoder::dispatchThreads(Indium::Size threadsPerGrid, Indium:
    record(threadsPerGrid, threadsPerThreadgroup, false, "dispatchThreads");
 }
 
-void ComputeCommandEncoder::dispatchThreadgroups(const std::shared_ptr<Indium::Buffer> &, size_t, Indium::Size) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::dispatchThreadgroups (indirect)");
+/* The GPU reads MTLDispatchThreadgroupsIndirectArguments (three u32
+ * threadgroup counts) when the launch runs (agx_metal_launch indirect_va);
+ * the M5's indirect launch takes them at a 4-byte aligned address */
+void ComputeCommandEncoder::dispatchThreadgroups(const std::shared_ptr<Indium::Buffer> &indirectBuffer,
+                                                 size_t indirectBufferOffset,
+                                                 Indium::Size threadsPerThreadgroup) {
+   auto buffer = std::dynamic_pointer_cast<Buffer>(indirectBuffer);
+   if (!buffer || indirectBufferOffset % 4 || indirectBufferOffset > buffer->length() ||
+       buffer->length() - indirectBufferOffset < 12) {
+      log("dispatchThreadgroups (indirect): no buffer of this device, or the offset is not a "
+          "multiple of 4 or leaves no room for the arguments: the dispatch is dropped");
+      return;
+   }
+   _retained.push_back(buffer);
+   record({1, 1, 1}, threadsPerThreadgroup, true, "dispatchThreadgroups (indirect)",
+          buffer->va() + indirectBufferOffset);
 }
 
 void ComputeCommandEncoder::setImageblockSize(size_t, size_t) {
@@ -745,6 +761,8 @@ void ComputeCommandEncoder::finish() {
       std::memcpy(table, d.table.data(), d.table.size());
       struct agx_metal_launch launch = {};
       launch.table_va = stream->tables->va() + i * block;
+      launch.table = table;
+      launch.indirect_va = d.indirect;
       /* the device's heaps, which the records' indices select in */
       launch.texture_heap_va = _device->textureHeapVa();
       launch.sampler_heap_va = _device->samplerHeapVa();

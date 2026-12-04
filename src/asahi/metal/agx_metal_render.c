@@ -55,6 +55,23 @@
 
 #define CHIP AGX_CHIP_G17G
 
+/* MTLDrawPrimitivesIndirectArguments and MTLDrawIndexedPrimitivesIndirectArguments
+ * (the SDK's MTLRenderCommandEncoder.h), what an indirect draw's buffer holds */
+struct mtl_draw_indirect {
+   uint32_t vertexCount, instanceCount, vertexStart, baseInstance;
+};
+struct mtl_draw_indexed_indirect {
+   uint32_t indexCount, instanceCount, indexStart;
+   int32_t baseVertex;
+   uint32_t baseInstance;
+};
+/* the vertex ABI's {first vertex, base instance} pair is read from them */
+_Static_assert(offsetof(struct mtl_draw_indirect, baseInstance) ==
+                  offsetof(struct mtl_draw_indirect, vertexStart) + 4 &&
+               offsetof(struct mtl_draw_indexed_indirect, baseInstance) ==
+                  offsetof(struct mtl_draw_indexed_indirect, baseVertex) + 4,
+               "the base vertex and instance are adjacent");
+
 #define REFUSE(...)                                                            \
    do {                                                                        \
       if (why)                                                                 \
@@ -1399,9 +1416,11 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
       REFUSE("the pipeline's sample count differs from the pass's");
    if (d->index_size && d->index_size != 2 && d->index_size != 4)
       REFUSE("index size");
-   if (!d->instance_count)
+   if (d->indirect && ((d->indirect & 3) || d->indirect >= (UINT64_C(1) << 48)))
+      REFUSE("indirect arguments misaligned or out of range");
+   if (!d->indirect && !d->instance_count)
       return true; /* nothing to draw */
-   if ((d->index_size ? d->index_count : d->vertex_count) == 0)
+   if (!d->indirect && (d->index_size ? d->index_count : d->vertex_count) == 0)
       return true;
 
    /* the uniform ranges: hk_g17p_graphics_uniform_ranges
@@ -1454,13 +1473,18 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
       };
    }
    if (p->linked_vs.uses_base_param) {
-      /* 2731-2739, hk_cmd_draw.c:11291-11310: {first vertex, first instance} */
+      /* 2731-2739, hk_cmd_draw.c:11291-11310: {first vertex, first instance};
+       * an indirect draw's are its arguments' last two words, which the
+       * vertex program loads when it runs */
       const uint32_t params[] = {d->index_size ? (uint32_t)d->base_vertex : d->vertex_start,
                                  d->base_instance};
+      const uint64_t address = !d->indirect ? alloc_upload(alloc, AGX_METAL_MEM_DATA, params, sizeof(params), 4)
+                               : d->index_size ? d->indirect + offsetof(struct mtl_draw_indexed_indirect, baseVertex)
+                                               : d->indirect + offsetof(struct mtl_draw_indirect, vertexStart);
       vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_FIRST_VERTEX(p->nr_slots),
          .size_halfs = 4,
-         .address = alloc_upload(alloc, AGX_METAL_MEM_DATA, params, sizeof(params), 4),
+         .address = address,
       };
    }
    if (vs->part.info.uses_draw_id) {
@@ -1508,8 +1532,11 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
       REFUSE("vertex program address");
    struct agx_vdm_state_update_draw_info info = {
       .source_layout = AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT,
-      .draw_path = d->index_size ? AGX_VDM_STATE_UPDATE_DRAW_DIRECT_INDEXED
-                                 : AGX_VDM_STATE_UPDATE_DRAW_DIRECT_NONINDEXED,
+      /* 10855-10860 */
+      .draw_path = d->indirect ? (d->index_size ? AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_INDEXED
+                                                : AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED)
+                               : (d->index_size ? AGX_VDM_STATE_UPDATE_DRAW_DIRECT_INDEXED
+                                                : AGX_VDM_STATE_UPDATE_DRAW_DIRECT_NONINDEXED),
       .rasterization_enabled = true,
       .raw_provoking_selector = p->provoking,
       .template_info = p->vprogram.template_info,
@@ -1763,25 +1790,41 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
       util_dynarray_append_array(&pass->vdm, uint8_t, record, (size_t)(out - record));
    }
 
-   /* the draw: hk_draw_impl (hk_cmd_draw.c:13077-13121) */
-   struct agx_draw draw = {
-      .b = agx_3d(d->index_size ? d->index_count : d->vertex_count, d->instance_count, 1),
-      .start = d->index_size ? 0 : d->vertex_start,
-      .start_instance = d->base_instance,
-   };
-   if (d->index_size) {
-      draw.indexed = true;
-      draw.index_size = d->index_size == 2 ? AGX_INDEX_SIZE_U16 : AGX_INDEX_SIZE_U32;
-      draw.index_buffer = d->index_buffer;
-      draw.index_buffer_range_B = d->index_buffer_size;
-      draw.index_bias = d->base_vertex;
+   /* the draw: hk_draw_impl (hk_cmd_draw.c:13077-13121); an indirect one as
+    * hk_draw_indirect_inner / hk_draw_indexed_indirect_inner make it
+    * (13966, 14082-14084), the index buffer range the bound one */
+   const enum agx_index_size index_size =
+      d->index_size == 2 ? AGX_INDEX_SIZE_U16 : AGX_INDEX_SIZE_U32;
+   struct agx_draw draw;
+   if (d->indirect && d->index_size) {
+      draw = agx_draw_indexed_indirect(d->indirect, d->index_buffer, d->index_buffer_size,
+                                       index_size, false);
+   } else if (d->indirect) {
+      draw = agx_draw_indirect(d->indirect);
+   } else {
+      draw = (struct agx_draw){
+         .b = agx_3d(d->index_size ? d->index_count : d->vertex_count, d->instance_count, 1),
+         .start = d->index_size ? 0 : d->vertex_start,
+         .start_instance = d->base_instance,
+      };
+      if (d->index_size) {
+         draw.indexed = true;
+         draw.index_size = index_size;
+         draw.index_buffer = d->index_buffer;
+         draw.index_buffer_range_B = d->index_buffer_size;
+         draw.index_bias = d->base_vertex;
+      }
    }
    const enum agx_chip record_chip = agx_vdm_index_list_record_chip(CHIP);
    const enum agx_primitive topology = agx_primitive_of(d->primitive);
    if (!agx_vdm_draw_supported(record_chip, draw, topology))
       REFUSE("draw record refused");
+   /* the restart index an indexed indirect packet's own state update
+    * carries: hk_draw_restart_index without restart (8302-8311); a direct
+    * record has none */
+   const uint32_t restart_index = draw.indexed ? agx_primitive_restart_index(draw.index_size) : 0;
    uint32_t words[32];
-   uint32_t *end = agx_vdm_draw(words, record_chip, draw, topology, 0);
+   uint32_t *end = agx_vdm_draw(words, record_chip, draw, topology, restart_index);
    util_dynarray_append_array(&pass->vdm, uint8_t, words,
                               (size_t)((uint8_t *)end - (uint8_t *)words));
 
@@ -1795,13 +1838,20 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
    pass->fs_resources.primary_bytes = MAX3(pass->fs_resources.primary_bytes,
       p->linked_fs.scratch_size, p->linked_fs.agx3_spectpr_scratch_size);
    pass->draws++;
+   if (d->indirect) {
+      /* the count is the GPU's (hk_g17p_emit_indirect_record, 13814-13815) */
+      pass->primitive_bound = UINT64_MAX;
+      return true;
+   }
    const uint64_t n = d->index_size ? d->index_count : d->vertex_count;
    const uint64_t prims = d->primitive == AGX_METAL_PRIM_POINTS ? n
                           : d->primitive == AGX_METAL_PRIM_LINES ? n / 2
                           : d->primitive == AGX_METAL_PRIM_LINE_STRIP ? (n ? n - 1 : 0)
                           : d->primitive == AGX_METAL_PRIM_TRIANGLE_STRIP ? (n >= 2 ? n - 2 : 0)
                                                                           : n / 3;
-   pass->primitive_bound += prims * d->instance_count;
+   const uint64_t draw_prims = prims * d->instance_count; /* both under 2^32 */
+   pass->primitive_bound = draw_prims > UINT64_MAX - pass->primitive_bound
+                              ? UINT64_MAX : pass->primitive_bound + draw_prims;
    return true;
 
 fail:

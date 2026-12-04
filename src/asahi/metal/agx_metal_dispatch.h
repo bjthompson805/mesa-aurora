@@ -77,15 +77,19 @@ uint32_t agx_metal_kernel_threadgroup_alloc(const struct agx_metal_kernel *kerne
 #define AGX_METAL_LAUNCH_PROGRAM_SIZE  6144u
 #define AGX_METAL_LAUNCH_PROGRAM_ALIGN 64u
 /* the stream bytes one launch appends: AGX3_G17G_NATIVE_COMPUTE_DISPATCH_SIZE,
- * the 40-byte direct launch and its 4-byte barrier */
+ * the 40-byte direct launch and its 4-byte barrier; the most a launch
+ * appends (an indirect one is 36 bytes and the barrier) */
 #define AGX_METAL_LAUNCH_CDM_SIZE      44u
 /* AGX3_CDM_STREAM_TERMINATE_SIZE */
 #define AGX_METAL_CDM_TERMINATE_SIZE   4u
 
 struct agx_metal_launch {
-   /* the argument table, filled by the caller (agx_metal.h); the heaps the
-    * kernel's textures and samplers index (0 when it has none) */
+   /* the argument table, filled by the caller (agx_metal.h), and its CPU
+    * mapping, whose grid slot (AGX_METAL_GRID_OFFSET) the launch writes;
+    * the heaps the kernel's textures and samplers index (0 when it has
+    * none) */
    uint64_t table_va;
+   void *table;
    uint64_t texture_heap_va;
    uint64_t sampler_heap_va;
 
@@ -93,6 +97,11 @@ struct agx_metal_launch {
    uint32_t grid[3];
    bool grid_in_threadgroups;
    uint32_t threads_per_threadgroup[3];
+   /* an indirect dispatch (dispatchThreadgroups:indirectBuffer:): the GPU
+    * address, 4-byte aligned, of its MTLDispatchThreadgroupsIndirectArguments
+    * (three u32 threadgroup counts), which the GPU reads when the launch
+    * runs; grid is then unused. 0: a direct dispatch. */
+   uint64_t indirect_va;
 
    void *uniforms;
    uint64_t uniforms_va;
@@ -107,11 +116,13 @@ struct agx_metal_compute_resources {
    uint32_t threads;           /* per threadgroup */
 };
 
-/* Writes LAUNCH's uniforms and program and appends its CDM launch, followed
- * by the strong barrier (flags 5) that orders it before what comes next, to
- * CDM + *LENGTH (CAPACITY bytes in all), advancing *LENGTH by
- * AGX_METAL_LAUNCH_CDM_SIZE; *RESOURCES gets the dispatch's record. On
- * failure nothing in the stream changes and *why says why.
+/* Writes LAUNCH's uniforms, program and the table's grid slot (a direct
+ * dispatch's threadgroup counts go in the uniform block, past the uniforms)
+ * and appends its CDM launch, followed by the strong barrier (flags 5) that
+ * orders it before what comes next, to CDM + *LENGTH (CAPACITY bytes in
+ * all), advancing *LENGTH by at most AGX_METAL_LAUNCH_CDM_SIZE; *RESOURCES
+ * gets the dispatch's record. On failure nothing in the stream changes and
+ * *why says why.
  */
 bool agx_metal_launch_append(const struct agx_device *dev,
                              const struct agx_metal_kernel *kernel,

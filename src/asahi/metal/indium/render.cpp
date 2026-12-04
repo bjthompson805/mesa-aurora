@@ -4,9 +4,8 @@
  *
  * indium-agx rendering: render pipeline states, depth/stencil states and
  * render command encoders on agx_metal_render.h (pipelines, passes, draws
- * built as Honeykrisp renders on M5). What the render API's v1 does not
- * handle -- several colour targets, stencil, multisampling, indirect
- * draws -- is refused with a log, never faked.
+ * built as Honeykrisp renders on M5). What the render API does not handle
+ * (agx_metal_render.h) is refused with a log, never faked.
  */
 
 #include "indium_agx.hpp"
@@ -853,10 +852,45 @@ void RenderCommandEncoder::drawIndexedPrimitives(Indium::PrimitiveType type, siz
    drawIndexedPrimitives(type, indexCount, indexType, indexBuffer, indexBufferOffset, 1, 0, 0);
 }
 
-void RenderCommandEncoder::drawPrimitives(Indium::PrimitiveType, const std::shared_ptr<Indium::Buffer> &, size_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::drawPrimitives (indirect)");
+/* Indirect draws: the GPU reads the arguments (MTLDrawPrimitivesIndirectArguments,
+ * MTLDrawIndexedPrimitivesIndirectArguments) when the draw runs; the M5's
+ * index list takes them at a 4-byte aligned address. The buffer's address,
+ * or 0 with the draw dropped. */
+uint64_t RenderCommandEncoder::indirectArguments(const std::shared_ptr<Indium::Buffer> &indirectBuffer,
+                                                 size_t offset, size_t size, const char *method) {
+   auto buffer = std::dynamic_pointer_cast<Buffer>(indirectBuffer);
+   if (!buffer || offset % 4 || offset > buffer->length() || buffer->length() - offset < size) {
+      log("%s: no buffer of this device, or the offset is not a multiple of 4 or leaves no "
+          "room for the arguments: the draw is dropped", method);
+      return 0;
+   }
+   _retained.push_back(buffer);
+   return buffer->va() + offset;
 }
 
-void RenderCommandEncoder::drawIndexedPrimitives(Indium::PrimitiveType, Indium::IndexType, const std::shared_ptr<Indium::Buffer> &, size_t, const std::shared_ptr<Indium::Buffer> &, size_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::drawIndexedPrimitives (indirect)");
+void RenderCommandEncoder::drawPrimitives(Indium::PrimitiveType type, const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t indirectBufferOffset) {
+   struct agx_metal_draw d {};
+   d.primitive = primitiveOf(type);
+   d.indirect = indirectArguments(indirectBuffer, indirectBufferOffset, 16, "drawPrimitives (indirect)");
+   if (d.indirect)
+      draw(d, "drawPrimitives (indirect)");
+}
+
+void RenderCommandEncoder::drawIndexedPrimitives(Indium::PrimitiveType type, Indium::IndexType indexType, const std::shared_ptr<Indium::Buffer> &indexBuffer, size_t indexBufferOffset, const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t indirectBufferOffset) {
+   auto ib = std::dynamic_pointer_cast<Buffer>(indexBuffer);
+   if (!ib || indexBufferOffset > ib->length()) {
+      log("drawIndexedPrimitives (indirect): no index buffer of this device, or the offset is past it");
+      return;
+   }
+   struct agx_metal_draw d {};
+   d.primitive = primitiveOf(type);
+   d.index_size = indexType == Indium::IndexType::UInt16 ? 2 : 4;
+   d.index_buffer = ib->va() + indexBufferOffset;
+   d.index_buffer_size = uint32_t(ib->length() - indexBufferOffset);
+   d.indirect = indirectArguments(indirectBuffer, indirectBufferOffset, 20,
+                                  "drawIndexedPrimitives (indirect)");
+   if (!d.indirect)
+      return;
+   _retained.push_back(ib);
+   draw(d, "drawIndexedPrimitives (indirect)");
 }

@@ -118,6 +118,11 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
 #define AGX_METAL_BUFFERS_OFFSET       0
 #define AGX_METAL_CONSTANT_DATA_OFFSET \
    (AGX_METAL_BUFFERS_OFFSET + AGX_METAL_MAX_BUFFERS * AGX_METAL_BUFFER_STRIDE)
+/* kernel: the u64 address of the dispatch's three u32 threadgroup counts,
+ * which [[threadgroups_per_grid]] (load_num_workgroups) reads -- uploaded
+ * for a direct dispatch, the indirect buffer's arguments for an indirect
+ * one, as hk's root cs.group_count_addr (hk_nir_lower_descriptors.c) */
+#define AGX_METAL_GRID_OFFSET          (AGX_METAL_CONSTANT_DATA_OFFSET + 8)
 /* AGX_G17P_EMRT_DESCRIPTOR_SIZE: texture, PBE, heap indices, sideband */
 #define AGX_METAL_TEXTURE_STRIDE       96
 #define AGX_METAL_TEXTURE_DESCRIPTOR   0
@@ -148,8 +153,8 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
 #define AGX_METAL_DRAW_SIZE                (32 + 64 /* VARYING_SLOT_MAX */)
 #define AGX_METAL_TABLE_SIZE (AGX_METAL_DRAW_OFFSET + AGX_METAL_DRAW_SIZE)
 
-_Static_assert(AGX_METAL_CONSTANT_DATA_OFFSET + 8 <= AGX_METAL_TEXTURES_OFFSET,
-               "buffers and the constant-data address fit before the textures");
+_Static_assert(AGX_METAL_GRID_OFFSET + 8 <= AGX_METAL_TEXTURES_OFFSET,
+               "buffers, the constant-data and grid addresses fit before the textures");
 _Static_assert(AGX_METAL_DRAW_OFFSET % 4 == 0, "draw words are aligned");
 
 /* The argument table's preamble uniform (16-bit halves) for each stage,
@@ -203,8 +208,9 @@ unsigned agx_metal_table_uniform(unsigned stage, unsigned nr_vbos);
 /* The draw-state values the vertex and fragment lowerings ask for
  * (load_uvs_index_agx, load_api_sample_mask_agx, load_first_vertex, ...)
  * become loads of the table's draw words or, for the vertex ABI's, of their
- * preamble uniforms. Run before agx_metal_lower_table_uniform. Returns false
- * with *error set on one it does not know.
+ * preamble uniforms; a kernel's load_num_workgroups a load through the
+ * table's grid address. Run before agx_metal_lower_table_uniform, for every
+ * stage. Returns false with *error set on one it does not know.
  */
 bool agx_metal_lower_draw_sysvals(struct nir_shader *nir, unsigned nr_vbos,
                                   const char **error);

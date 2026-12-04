@@ -582,8 +582,13 @@ namespace IndiumAgx {
          uint32_t grid[3];
          uint32_t threads[3];
          bool inThreadgroups;
+         /* an indirect dispatch's arguments (GPU address), or 0 */
+         uint64_t indirect;
       };
-      void record(Indium::Size grid, Indium::Size threads, bool inThreadgroups, const char *method);
+      /* INDIRECT: the GPU address of an indirect dispatch's threadgroup
+       * counts (GRID is then unused), or 0 */
+      void record(Indium::Size grid, Indium::Size threads, bool inThreadgroups, const char *method,
+                  uint64_t indirect = 0);
       void bindAddress(size_t index, uint64_t va, uint64_t length);
       /* SIZE bytes of the table at OFFSET (a record), extending what the
        * dispatches snapshot */
@@ -734,6 +739,8 @@ namespace IndiumAgx {
       void bindTexture(Stage &stage, const std::shared_ptr<Indium::Texture> &texture, size_t index);
       void bindSampler(Stage &stage, const std::shared_ptr<Indium::SamplerState> &state, size_t index);
       void draw(struct agx_metal_draw &d, const char *method);
+      uint64_t indirectArguments(const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t offset,
+                                 size_t size, const char *method);
 
       std::shared_ptr<Device> _device;
       std::shared_ptr<CommandBuffer> _commandBuffer;

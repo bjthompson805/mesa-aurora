@@ -36,6 +36,17 @@ _Static_assert(AGX_METAL_CDM_TERMINATE_SIZE == AGX3_CDM_STREAM_TERMINATE_SIZE,
 _Static_assert(sizeof(struct agx_metal_compute_resources) == 12,
                "three words of drm_asahi_compute_program");
 
+/* where in the launch's uniform block a direct dispatch's threadgroup counts
+ * go (my choice: past the uniforms, which end at a kernel's table uniform) */
+#define LAUNCH_GRID_COUNTS 48u
+/* agx3_m5_native_indirect_dispatch_append: 36 bytes with the local size, and
+ * the barrier */
+#define LAUNCH_INDIRECT_CDM_SIZE (36u + AGX3_CDM_BARRIER_SIZE)
+_Static_assert(LAUNCH_GRID_COUNTS + 12 <= AGX_METAL_LAUNCH_UNIFORMS_SIZE,
+               "the counts fit the uniform block");
+_Static_assert(LAUNCH_INDIRECT_CDM_SIZE <= AGX_METAL_LAUNCH_CDM_SIZE,
+               "an indirect launch is no longer than a direct one");
+
 static void
 bo_release(struct agx_device *dev, struct agx_bo **bo)
 {
@@ -155,11 +166,12 @@ agx_metal_launch_append(const struct agx_device *dev,
       return false;
    }
 
+   const bool indirect = l->indirect_va != 0;
    uint32_t local[3], threads = 1;
    for (unsigned i = 0; i < 3; i++) {
       local[i] = l->threads_per_threadgroup[i];
       threads *= local[i];
-      if (!local[i] || !l->grid[i]) {
+      if (!local[i] || (!indirect && !l->grid[i])) {
          *why = "empty grid or threadgroup";
          return false;
       }
@@ -169,14 +181,32 @@ agx_metal_launch_append(const struct agx_device *dev,
       *why = "more than 1024 threads per threadgroup";
       return false;
    }
+   /* agx3_m5_native_indirect_dispatch_append's bounds */
+   if (indirect && ((l->indirect_va & 3) || l->indirect_va >= (UINT64_C(1) << 48) ||
+                    local[0] > 0x7ff || local[1] > 0x7ff || local[2] > 0x7ff)) {
+      *why = "indirect arguments misaligned or out of range, or a threadgroup side over 2047";
+      return false;
+   }
+   if (!l->table || (sh->table_uniform + 4) * 2 > LAUNCH_GRID_COUNTS) {
+      *why = "no table mapping, or the uniforms overlap the grid counts";
+      return false;
+   }
 
    /* uniforms: the texture heap (halves 0..3), the sampler heap (4..7), the
-    * table's address at the kernel's table uniform (metal_run) */
+    * table's address at the kernel's table uniform (metal_run); a direct
+    * dispatch's threadgroup counts past them, for the table's grid slot */
    uint16_t *halves = l->uniforms;
    memset(halves, 0, AGX_METAL_LAUNCH_UNIFORMS_SIZE);
    memcpy(&halves[AGX_METAL_TEXTURE_HEAP_UNIFORM], &l->texture_heap_va, 8);
    memcpy(&halves[AGX_METAL_TEXTURE_HEAP_UNIFORM + 4], &l->sampler_heap_va, 8);
    memcpy(&halves[sh->table_uniform], &l->table_va, 8);
+   if (!indirect) {
+      uint32_t groups[3];
+      for (unsigned i = 0; i < 3; i++)
+         groups[i] = l->grid_in_threadgroups ? l->grid[i] : DIV_ROUND_UP(l->grid[i], local[i]);
+      memcpy((uint8_t *)l->uniforms + LAUNCH_GRID_COUNTS, groups, sizeof(groups));
+   }
+   const uint64_t grid_va = indirect ? l->indirect_va : l->uniforms_va + LAUNCH_GRID_COUNTS;
    struct agx3_ioto_uniform_range ranges[2] = { {
       .start_halfs = 0,
       .size_halfs = sh->table_uniform + 4,
@@ -274,13 +304,21 @@ agx_metal_launch_append(const struct agx_device *dev,
       .data = (uint8_t *)cdm + *length,
       .capacity = capacity - *length,
    };
-   if (!agx3_m5_native_compute_dispatch_append(&launch, &grid, 5, &sink) ||
-       sink.length != AGX_METAL_LAUNCH_CDM_SIZE) {
+   /* an indirect launch reads the threadgroup counts at the address and
+    * carries the local size (hk_dispatch_m5_native, an INDIRECT_GLOBAL grid,
+    * hk_cmd_dispatch.c:2007-2011) */
+   const bool appended = indirect
+      ? agx3_m5_native_indirect_dispatch_append(&launch, l->indirect_va, local, 5, &sink) &&
+           sink.length == LAUNCH_INDIRECT_CDM_SIZE
+      : agx3_m5_native_compute_dispatch_append(&launch, &grid, 5, &sink) &&
+           sink.length == AGX_METAL_LAUNCH_CDM_SIZE;
+   if (!appended) {
       *why = "CDM launch";
       return false;
    }
 
    memcpy(l->program, program.bytes, program.length);
+   memcpy((uint8_t *)l->table + AGX_METAL_GRID_OFFSET, &grid_va, 8);
    *length += sink.length;
    /* hk_m5_compute_resources (hk_cmd_dispatch.c:2017-2019) */
    *resources = (struct agx_metal_compute_resources){
