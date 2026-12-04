@@ -3474,6 +3474,57 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
+   /* Metal's `interpolant<T, P>` (the "pull model"): the argument is a pointer
+    * and its node carries air.interpolation_function and the mode
+    * (air.perspective or air.no_perspective); arg_type_name is the value's
+    * type (`float4`). The input takes its varying slot in argument order like
+    * any other, and the air.interpolate_* calls read it (interpolate_op in
+    * air_intrinsics.c). Our port.
+    */
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       md_key(node, "air.fragment_input") >= 0 &&
+       md_key(node, "air.interpolation_function") >= 0) {
+      const char *name = md_key_str(node, "air.arg_name");
+      const char *tn = md_key_str(node, "air.arg_type_name");
+      unsigned comps = 1, bits;
+      if (tn && !strncmp(tn, "float", 5))
+         bits = 32;
+      else if (tn && !strncmp(tn, "half", 4))
+         bits = 16;
+      else
+         return air_error(c, "interface: an interpolant (%s) of type %s: only float and "
+                             "half values are interpolated", name ? name : "unnamed",
+                          tn ? tn : "unnamed");
+      const char *d = tn + (bits == 32 ? 5 : 4);
+      if (*d >= '2' && *d <= '4' && d[1] == '\0')
+         comps = *d - '0';
+      else if (*d != '\0')
+         return air_error(c, "interface: an interpolant (%s) of type %s",
+                          name ? name : "unnamed", tn);
+      if (md_key(node, "air.flat") >= 0)
+         return air_error(c, "interface: a flat interpolant (%s)", name ? name : "unnamed");
+
+      unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_in,
+                                              bits == 16 ? glsl_f16vec_type(comps) :
+                                                           glsl_vec_type(comps),
+                                              name ? name : "interpolant");
+      var->data.location = slot;
+      var->data.driver_location = c->nir->num_inputs++;
+      var->data.interpolation = md_key(node, "air.no_perspective") >= 0 ?
+                                INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
+      add_varying(c, name, slot, comps, node);
+
+      c->interp_vars = reralloc(c->mem_ctx, c->interp_vars, nir_variable *,
+                                c->num_interp_vars + 1);
+      c->interp_vars[c->num_interp_vars] = var;
+      c->params[param] = air_val_ptr(c, (struct air_ptr) {
+         .class = AIR_PTR_INTERPOLANT,
+         .binding = c->num_interp_vars++,
+      });
+      return true;
+   }
+
    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||
        md_key(node, "air.stage_in") >= 0) {
       /* A vertex attribute and an interpolated varying are two different things

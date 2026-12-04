@@ -2862,6 +2862,67 @@ sincos_op(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/* air.interpolate_<where>_<mode>.<type>(interpolant[, sample]): Metal's
+ * interpolant<T, P>::interpolate_at_center/_at_centroid/_at_sample. <mode>
+ * (perspective, no_perspective) must be the one the argument was declared
+ * with. The offset form is refused for now: nothing in WoW's corpus calls it
+ * and Metal's offset origin is not confirmed here (our port).
+ */
+static bool
+interpolate_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   const char *op = n->part[0] + strlen("interpolate_");
+   const char *where_end = strchr(op, '_');
+   if (!where_end)
+      return air_error(c, "intrinsic: air.%s", n->part[0]);
+   const size_t wlen = where_end - op;
+   const char *mode = where_end + 1;
+
+   /* operand 0 is the callee; the arguments follow */
+   struct air_val *v = in->num_operands > 1 ? air_get(c, in->operands[1]) : NULL;
+   if (!v || v->kind != AIR_VAL_PTR || v->ptr.class != AIR_PTR_INTERPOLANT)
+      return air_error(c, "intrinsic: air.%s on something that is not an interpolant",
+                       n->part[0]);
+   nir_variable *var = c->interp_vars[v->ptr.binding];
+
+   const bool want_noperspective = !strcmp(mode, "no_perspective");
+   if (!want_noperspective && strcmp(mode, "perspective"))
+      return air_error(c, "intrinsic: air.%s (interpolation mode %s)", n->part[0], mode);
+   if (want_noperspective != (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE))
+      return air_error(c, "intrinsic: air.%s on an interpolant declared %s", n->part[0],
+                       want_noperspective ? "perspective" : "no_perspective");
+
+   const unsigned comps = glsl_get_vector_elements(var->type);
+   const unsigned bits = glsl_get_bit_size(var->type);
+   nir_deref_instr *deref = nir_build_deref_var(&c->b, var);
+   nir_def *r;
+   if (wlen == 6 && !strncmp(op, "center", 6)) {
+      r = nir_load_deref(&c->b, deref);
+   } else if (wlen == 8 && !strncmp(op, "centroid", 8)) {
+      r = nir_interp_deref_at_centroid(&c->b, comps, bits, &deref->def);
+   } else if (wlen == 6 && !strncmp(op, "sample", 6)) {
+      nir_def *s = in->num_operands > 2 ? air_get_ssa(c, in->operands[2]) : NULL;
+      if (!s)
+         return false;
+      r = nir_interp_deref_at_sample(&c->b, comps, bits, &deref->def,
+                                     nir_u2u32(&c->b, s));
+   } else {
+      return air_error(c, "intrinsic: air.%s (interpolation at %.*s)", n->part[0],
+                       (int)wlen, op);
+   }
+
+   /* the call's own type: the same width, possibly another float size */
+   if (air_nir_components(in->base.type) != comps)
+      return air_error(c, "intrinsic: air.%s returning %u components of a %u-component "
+                          "interpolant", n->part[0], air_nir_components(in->base.type),
+                       comps);
+   const unsigned want = air_nir_bit_size(c, in->base.type);
+   if (want != bits)
+      r = nir_f2fN(&c->b, r, want);
+   air_set(c, &in->base, air_val_ssa(c, r));
+   return true;
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -2887,6 +2948,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   if (!strncmp(n.part[0], "interpolate_", 12))
+      return interpolate_op(c, in, &n);
    if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos") ||
        !strcmp(n.part[0], "precise_sincos"))
       return sincos_op(c, in);

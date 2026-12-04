@@ -71,6 +71,13 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* A FRAGMENT INPUT TAKEN AS AN INTERPOLANT (Metal's `interpolant<T, P>`,
+    * the "pull model"): the argument is a pointer, and air.interpolate_*
+    * calls read the input at the pixel centre, the centroid or a sample.
+    * .binding is the input's index in air_ctx.interp_vars (our port).
+    */
+   AIR_PTR_INTERPOLANT,
 };
 
 struct air_ptr {
@@ -289,6 +296,10 @@ struct air_ctx {
    /* what the entry point's parameters are */
    unsigned num_params;
    struct air_val **params;
+
+   /* the fragment inputs taken as interpolants (AIR_PTR_INTERPOLANT) */
+   unsigned num_interp_vars;
+   nir_variable **interp_vars;
 
    /* the argument buffers the entry point declares, in the order its input
     * metadata lists them, which is the order their members are numbered in */
