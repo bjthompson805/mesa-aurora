@@ -43,7 +43,9 @@ enum air_ptr_class {
    AIR_PTR_SCRATCH,       /* an alloca, or a program-scope variable */
    AIR_PTR_CONSTANT_DATA, /* a constant global: nir->constant_data */
    AIR_PTR_FUNCTION_CONSTANT, /* a function constant: .binding is its index */
-   AIR_PTR_TEXTURE,       /* a texture handle; offset unused */
+   AIR_PTR_TEXTURE,       /* a texture handle; offset NULL, or (our port) a
+                           * run-time texture index relative to .binding:
+                           * a texture picked out of a local array */
    AIR_PTR_SAMPLER,       /* a sampler handle */
 
    /* An ARGUMENT BUFFER (`air.indirect_buffer`): .binding is the set's number

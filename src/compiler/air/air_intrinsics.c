@@ -2111,15 +2111,20 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
       }
    }
 
-   nir_tex_instr *q = nir_tex_instr_create(c->nir, lod ? 1 : 0);
+   nir_tex_instr *q = nir_tex_instr_create(c->nir, (lod ? 1 : 0) + (tex->offset ? 1 : 0));
    q->op = op;
    q->sampler_dim = t->dim;
    q->is_array = t->is_array;
    q->dest_type = nir_type_int32;
    q->texture_index = tex->binding;
    q->sampler_index = 0;
+   unsigned qs = 0;
    if (lod)
-      q->src[0] = (nir_tex_src){ .src_type = nir_tex_src_lod, .src = nir_src_for_ssa(lod) };
+      q->src[qs++] = (nir_tex_src){ .src_type = nir_tex_src_lod, .src = nir_src_for_ssa(lod) };
+   /* a texture picked at run time out of a local array (our port; AIR_OP_LOAD) */
+   if (tex->offset)
+      q->src[qs++] = (nir_tex_src){ .src_type = nir_tex_src_texture_offset,
+                                    .src = nir_src_for_ssa(tex->offset) };
    /* NIR fixes the size of a query's result itself -- txs is two components
     * for a 2D texture whatever the caller asks one of them for -- so it is
     * asked here and the component picked afterwards.
@@ -2655,7 +2660,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * exactly six, and the next source anyone adds should not be the one that overflows
     * this silently.
     */
-   nir_tex_src srcs[7];
+   nir_tex_src srcs[8];   /* the most an op takes, plus a run-time texture index */
    unsigned nsrc = 0;
    srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_coord,
                                  .src = nir_src_for_ssa(coord) };
@@ -2782,6 +2787,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          .src = nir_src_for_ssa(which),
       };
    }
+   /* a texture picked at run time out of a local array (our port; AIR_OP_LOAD) */
+   if (tex.offset)
+      srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_texture_offset,
+                                    .src = nir_src_for_ssa(tex.offset) };
 
    nir_tex_instr *tex_instr = nir_tex_instr_create(c->nir, nsrc);
    tex_instr->op = op;

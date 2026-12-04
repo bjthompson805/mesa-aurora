@@ -4980,6 +4980,58 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, sp->val);
          return true;
       }
+      /* A TEXTURE PICKED AT RUN TIME out of a local array (our port). WoW's
+       * multi-layer terrain shaders copy their texture arguments into
+       * `alloca [17 x %"struct.metal::texture2d"]` (or 34, 68) and sample
+       * the one a loop index names. Each element was stored once at a
+       * constant offset (scratch_ptr_store); the load's offset is known only
+       * at run time, so the texture is the stored one whose offset it equals:
+       * a select chain over the candidates giving a run-time texture index
+       * relative to the lowest binding (AIR_PTR_TEXTURE with .offset, which
+       * texture_op passes as nir_tex_src_texture_offset). Every in-bounds
+       * offset equals exactly one stored element's, so including the
+       * textures of other locals in the chain changes no in-bounds answer.
+       */
+      if (in->base.type && in->base.type->kind == AIR_TYPE_POINTER &&
+          p->ptr.class == AIR_PTR_SCRATCH && p->ptr.offset && c->scratch_ptrs) {
+         const struct air_ptr *first = NULL;
+         unsigned base = ~0u, n = 0;
+         hash_table_foreach(c->scratch_ptrs, e) {
+            const struct scratch_ptr *sp = e->data;
+            if (!sp->val || sp->val->kind != AIR_VAL_PTR ||
+                sp->val->ptr.class != AIR_PTR_TEXTURE)
+               continue;
+            const struct air_ptr *tp = &sp->val->ptr;
+            if (sp->stores != 1 || tp->is_image || tp->offset ||
+                (first && tp->pointee != first->pointee))
+               return air_error(c, "instruction: a texture picked at run time out of a local "
+                                   "whose textures are not all one kind, stored once");
+            if (!first)
+               first = tp;
+            base = MIN2(base, tp->binding);
+            n++;
+         }
+         if (n) {
+            nir_def *off = p->ptr.offset;
+            if (off->bit_size != 32)
+               off = nir_u2u32(&c->b, off);
+            nir_def *idx = nir_imm_int(&c->b, first->binding - base);
+            hash_table_foreach(c->scratch_ptrs, e) {
+               const struct scratch_ptr *sp = e->data;
+               if (!sp->val || sp->val->kind != AIR_VAL_PTR ||
+                   sp->val->ptr.class != AIR_PTR_TEXTURE)
+                  continue;
+               const uint32_t at = (uint32_t)((uintptr_t)e->key - 1);
+               idx = nir_bcsel(&c->b, nir_ieq_imm(&c->b, off, at),
+                               nir_imm_int(&c->b, sp->val->ptr.binding - base), idx);
+            }
+            struct air_ptr tp = *first;
+            tp.binding = base;
+            tp.offset = idx;
+            air_set(c, &in->base, air_val_ptr(c, tp));
+            return true;
+         }
+      }
       /* An argument buffer resolves before it loads: the byte offset names a
        * member and the member's descriptor names a binding, so this load
        * becomes a pointer and not an instruction.
