@@ -608,6 +608,7 @@ main(int argc, char **argv)
    if (argc != 4)
       FAIL("usage: metal_draw FILE.metallib VERTEX_FUNCTION FRAGMENT_FUNCTION");
    const bool check_flat = !strcmp(argv[3], "tri_fs_flat");
+   const bool check_colour = !strcmp(argv[3], "tri_fs_colour");
 
    glsl_type_singleton_init_or_ref();
    void *ctx = ralloc_context(NULL);
@@ -623,8 +624,16 @@ main(int argc, char **argv)
    if (!compile_metal(ctx, &lib, argv[2], MESA_SHADER_VERTEX, &vs) ||
        !compile_metal(ctx, &lib, argv[3], MESA_SHADER_FRAGMENT, &fs))
       return 1;
-   if (vs.nr_vbos)
-      FAIL("vertex buffers are not handled (the prolog key's attributes)");
+   /* The test vertex descriptor (my choice): one interleaved buffer, stride
+    * 12, of {float2 position [[attribute(0)]], uchar4 normalized colour
+    * [[attribute(1)]]}, the triangle tri_vs draws without one */
+   static const struct {
+      enum pipe_format format;
+      unsigned offset;
+   } test_attribs[2] = {{PIPE_FORMAT_R32G32_FLOAT, 0}, {PIPE_FORMAT_R8G8B8A8_UNORM, 8}};
+   const unsigned vb_stride = 12;
+   if (vs.attribs_read & ~BITFIELD64_MASK(ARRAY_SIZE(test_attribs)))
+      FAIL("the vertex function reads attributes beyond the test descriptor's");
    if (vs.indexed || fs.indexed)
       FAIL("texture heaps are not handled (hk_cmd_buffer.c:2906-2920)");
 
@@ -693,7 +702,17 @@ main(int argc, char **argv)
    /* 10304: !use_prolog; agx_metal_compile lowers the inputs to the prolog
     * (hk_shader.c:7803-7808: use_prolog) */
    prolog_key.static_vi = false;
-   /* component_mask: empty, nr_vbos is 0 */
+   /* 10319-10341: the components read, and per slot (the attributes read
+    * below it) the format, the stride, per-vertex stepping
+    * (agx_fill_velem_keys, 10248) */
+   BITSET_COPY(prolog_key.component_mask, vs.attrib_components_read);
+   u_foreach_bit64(a, vs.attribs_read) {
+      const unsigned slot = util_bitcount64(vs.attribs_read & BITFIELD64_MASK(a));
+      prolog_key.attribs[slot] = (struct agx_velem_key){
+         .format = test_attribs[a].format,
+         .stride = vb_stride,
+      };
+   }
    struct agx_shader_part prolog;
    if (!compile_part(&dev, agx_nir_vs_prolog_raw, &prolog_key, false, false, 0,
                      &prolog)) /* 6907-6912 */
@@ -876,12 +895,55 @@ main(int argc, char **argv)
    const uint64_t fs_table_ptr_va = arena_upload(&data, &fs_table_ptr, 8, 8);
    struct agx3_ioto_uniform_range vs_ranges[8], fs_ranges[8];
    size_t vs_count = 0, fs_count = 0;
+   if (vs.nr_vbos) {
+      /* The vertex buffer: tri_vs's triangle, red, green, blue. Each
+       * attribute slot's base and clamp as hk computes them
+       * (hk_cmd_draw.c:11190-11240, agx_calculate_vbo_clamp) and publishes
+       * them (hk_cmd_buffer.c:2697-2725): bases from the vertex ABI's
+       * start, clamps after them */
+      struct {
+         float pos[2];
+         uint8_t colour[4];
+      } vertices[3] = {
+         {{-1, -1}, {255, 0, 0, 255}},
+         {{1, -1}, {0, 255, 0, 255}},
+         {{-1, 1}, {0, 0, 255, 255}},
+      };
+      static_assert(sizeof(vertices[0]) == 12, "the test stride");
+      const uint64_t vb = arena_upload(&data, vertices, sizeof(vertices), 16);
+      uint64_t bases[AGX_MAX_VBUFS] = {0};
+      uint32_t clamps[AGX_MAX_VBUFS] = {0};
+      for (unsigned slot = 0; slot < vs.nr_vbos; ++slot) {
+         bases[slot] = AGX_ZERO_PAGE_ADDRESS;
+         clamps[slot] = 0;
+      }
+      u_foreach_bit64(a, vs.attribs_read) {
+         const unsigned slot = util_bitcount64(vs.attribs_read & BITFIELD64_MASK(a));
+         clamps[slot] = agx_calculate_vbo_clamp(vb, test_attribs[a].format,
+                                                sizeof(vertices), vb_stride,
+                                                test_attribs[a].offset, &bases[slot]);
+      }
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_VBO_BASE(0),
+         .size_halfs = 4 * vs.nr_vbos,
+         .address = arena_upload(&data, bases, 8 * vs.nr_vbos, 8),
+      };
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE +
+                        AGX_ABI_VUNI_VBO_CLAMP(vs.nr_vbos, 0),
+         .size_halfs = 2 * vs.nr_vbos,
+         .address = arena_upload(&data, clamps, 4 * vs.nr_vbos, 4),
+      };
+      if (!vb)
+         FAIL("out of memory");
+   }
    if (linked_vs.uses_base_param) {
       /* 2731-2739, hk_cmd_draw.c:11291-11310, hk_cmd_upload.c:149-158:
        * {first vertex, first instance} of the draw */
       const uint32_t params[] = {draw.start, draw.start_instance};
       vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
-         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_FIRST_VERTEX(0),
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE +
+                        AGX_ABI_VUNI_FIRST_VERTEX(vs.nr_vbos),
          .size_halfs = 4,
          .address = arena_upload(&data, params, sizeof(params), 4),
       };
@@ -890,7 +952,7 @@ main(int argc, char **argv)
       /* 2740-2756, hk_cmd_upload.c:172-189: the draw index's dword */
       const uint32_t draw_id = 0;
       vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
-         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_DRAW_ID(0),
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_DRAW_ID(vs.nr_vbos),
          .size_halfs = 2,
          .address = arena_upload(&data, &draw_id, sizeof(draw_id), 4),
       };
@@ -1460,6 +1522,14 @@ main(int argc, char **argv)
             ok = true;
             for (unsigned c = 0; c < 4; ++c)
                ok &= abs((int)p[c] - (int)flat_rgba[c]) <= 1;
+         } else if (check_colour) {
+            /* the window-space barycentrics of the pixel centre: vertex 0
+             * (red) at (0,64), 1 (green) at (64,64), 2 (blue) at (0,0) */
+            const float px = x + 0.5f, py = y + 0.5f;
+            const float want[4] = {(py - px) / 64, px / 64, 1 - py / 64, 1};
+            ok = true;
+            for (unsigned c = 0; c < 4; ++c)
+               ok &= abs((int)p[c] - (int)lroundf(want[c] * 255)) <= 1;
          } else {
             ok = memcmp(p, clear_rgba, 4) != 0; /* covered: not the clear colour */
          }
@@ -1470,6 +1540,6 @@ main(int argc, char **argv)
       }
    }
    printf("%s: %u of %u pixels wrong (%s)\n", bad ? "FAIL" : "PASS", bad, checked,
-          check_flat ? "colour and coverage" : "coverage only");
+          check_flat || check_colour ? "colour and coverage" : "coverage only");
    return bad ? 1 : 0;
 }

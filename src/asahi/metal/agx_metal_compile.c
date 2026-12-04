@@ -131,12 +131,13 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
     * fills, so it does not depend on the vertex descriptor's formats. */
    unsigned nr_vbos = 0;
    if (stage == MESA_SHADER_VERTEX) {
-      BITSET_DECLARE(components, AGX_MAX_ATTRIBS * 4) = { 0 };
+      /* hk_compile_shader_impl: attribs_read before the prolog lowering */
+      out->attribs_read = nir->info.inputs_read >> VERT_ATTRIB_GENERIC0;
       NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_in);
       NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, agx_nir_gather_vs_inputs, components);
+      NIR_PASS(_, nir, agx_nir_gather_vs_inputs, out->attrib_components_read);
       NIR_PASS(_, nir, agx_nir_lower_vs_input_to_prolog);
-      nr_vbos = DIV_ROUND_UP(BITSET_LAST_BIT(components), 4);
+      nr_vbos = DIV_ROUND_UP(BITSET_LAST_BIT(out->attrib_components_read), 4);
    }
 
    /* M5 samples and fetches through the heaps, as hk_compile_nir does */

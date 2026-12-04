@@ -62,8 +62,12 @@ struct agx_metal_shader {
    struct agx_shader_part part;
    /* the argument table's preamble uniform (agx_metal_table_uniform) */
    unsigned table_uniform;
-   /* vertex: the prolog's vertex buffer count */
+   /* vertex: the prolog's attribute slot count (hk's nr_vbos), the Metal
+    * attributes read (bit n: [[attribute(n)]]; slot = the bits below it
+    * read) and their components (4 per slot), as the prolog key takes them */
    unsigned nr_vbos;
+   uint64_t attribs_read;
+   BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
    /* textures read through the heaps (agx_nir_lower_g17g_indexed_reads) */
    bool indexed;
    /* kernel: with a native constant program */
