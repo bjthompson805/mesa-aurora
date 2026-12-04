@@ -638,6 +638,7 @@ main(int argc, char **argv)
    const bool check_flat = !strcmp(argv[3], "tri_fs_flat");
    const bool check_colour = !strcmp(argv[3], "tri_fs_colour");
    const bool check_tex = !strcmp(argv[3], "tri_fs_tex");
+   const bool check_blend = !strcmp(argv[3], "tri_fs_blend");
 
    glsl_type_singleton_init_or_ref();
    void *ctx = ralloc_context(NULL);
@@ -809,12 +810,19 @@ main(int argc, char **argv)
    epilog_key.max_bytes_per_tile = tib.max_bytes_per_tile;
    epilog_key.max_samples_per_tile = tib.max_samples_per_tile;
    epilog_key.rt_formats[0] = rt_format; /* 10558-10570: unchanged on M5 */
-   /* 10586-10592: blending off, every channel written */
+   /* 10586-10592: blending off, every channel written; for tri_fs_blend
+    * (my choice of test) the usual alpha blend, rgb = src * srcA +
+    * dst * (1 - srcA), a = srcA + dstA * (1 - srcA) (10608-10618) */
    epilog_key.blend.rt[0] = (struct agx_blend_rt_key){
       .colormask = 0xf,
-      .mode = agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
-                                      PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
-                                      PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+      .mode = check_blend
+                 ? agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
+                                           PIPE_BLENDFACTOR_INV_SRC_ALPHA, PIPE_BLEND_ADD,
+                                           PIPE_BLENDFACTOR_ONE,
+                                           PIPE_BLENDFACTOR_INV_SRC_ALPHA)
+                 : agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+                                           PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
+                                           PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
    };
    /* 7545-7547: no prolog (no statistics, cull distances, API mask or
     * early tests). 7596-7647: the inline-blend program applies to
@@ -1626,6 +1634,12 @@ main(int argc, char **argv)
             ok = true;
             for (unsigned c = 0; c < 4; ++c)
                ok &= abs((int)p[c] - (int)lroundf(want[c] * 255)) <= 1;
+         } else if (check_blend) {
+            /* (1, 0.5, 0.25, 0.5) over the clear colour (0, 0, 0, 1) */
+            const uint8_t want[4] = {128, 64, 32, 255};
+            ok = true;
+            for (unsigned c = 0; c < 4; ++c)
+               ok &= abs((int)p[c] - (int)want[c]) <= 1;
          } else if (check_tex) {
             /* the texel under the pixel, nearest */
             const uint8_t want[4] = {4 * x, 4 * y, 128, 255};
@@ -1640,7 +1654,7 @@ main(int argc, char **argv)
       }
    }
    printf("%s: %u of %u pixels wrong (%s)\n", bad ? "FAIL" : "PASS", bad, checked,
-          check_flat || check_colour || check_tex ? "colour and coverage"
+          check_flat || check_colour || check_tex || check_blend ? "colour and coverage"
                                                   : "coverage only");
    return bad ? 1 : 0;
 }
