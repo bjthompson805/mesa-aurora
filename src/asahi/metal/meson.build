@@ -2,14 +2,21 @@
 # SPDX-License-Identifier: MIT
 
 # Metal on AGX: the argument-table binding pass and the compile of a Metal
-# function to M5 code (libasahi_metal), and air_agx, the offline AIR -> M5
-# machine code tool (m5-metal branch).
+# function to M5 code, a kernel's launch and submission on the M5
+# (agx_metal_dispatch.h) and the runtime helpers a C++ runtime calls
+# (agx_metal_runtime.h) (libasahi_metal); air_agx, the offline AIR -> M5
+# machine code tool; metal_run and metal_draw, the GPU checks; indium_agx,
+# Darling's Indium interface on all of it (m5-metal branch).
 
 libasahi_metal = static_library(
   'asahi_metal',
-  files('agx_metal_lower.c', 'agx_metal_compile.c'),
-  include_directories : [inc_include, inc_src, inc_asahi],
-  dependencies : [idep_nir, idep_mesautil, idep_air, idep_agx_opcodes_h],
+  files('agx_metal_lower.c', 'agx_metal_compile.c', 'agx_metal_dispatch.c',
+        'agx_metal_runtime.c'),
+  # agx_device.h's libagx headers only: libasahi_lib has libagx's code
+  include_directories : [inc_include, inc_src, libasahi_lib_includes,
+                         include_directories('../libagx')],
+  dependencies : [idep_nir, idep_mesautil, idep_air, idep_agx_opcodes_h,
+                  idep_agx_pack, dep_libdrm],
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )
@@ -29,6 +36,13 @@ executable('metal_run', files('metal_run.c',
                   idep_libagx, idep_libagx_shaders_h, idep_agx_pack, dep_libdrm],
   link_with : [libasahi_metal, libasahi_compiler, libasahi_lib, libasahi_layout],
   build_by_default : false)
+
+# Darling's Indium (the C++ interface its Metal.framework is written on),
+# natively on the M5 through the above: indium/. The interface's headers stay
+# in Darling's tree (-Dindium-include-dir=.../deps/indium/include).
+if get_option('indium-include-dir') != ''
+  subdir('indium')
+endif
 
 # one triangle on the M5 through agxdrm, drawn as Honeykrisp draws on M5
 executable('metal_draw', files('metal_draw.c',

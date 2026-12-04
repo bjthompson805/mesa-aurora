@@ -917,3 +917,13 @@ option(
                 'metal_draw) and the asahi compiler and lib it needs, ' +
                 'without the asahi Gallium or Vulkan drivers.'
 )
+
+option(
+  'indium-include-dir',
+  type : 'string',
+  value : '',
+  description : 'The include directory of Darling\'s Indium interface ' +
+                '(darling/src/external/metal/deps/indium/include). When set, ' +
+                'src/asahi/metal builds indium_agx, Indium on Metal-on-AGX, ' +
+                'and its test; empty (the default) builds neither.'
+)

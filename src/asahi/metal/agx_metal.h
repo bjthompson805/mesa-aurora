@@ -78,6 +78,12 @@ struct agx_metal_shader {
    /* fragment: what the epilog needs to know of the main part
     * (agx_nir_lower_fs_output_to_epilog_for_device) */
    struct agx_fs_epilog_link_info epilog;
+   /* the shader's constant data (nir->constant_data, which air_to_nir fills
+    * from the module's read-only globals), malloc'd (free it) or NULL: the
+    * argument table's constant slot (AGX_METAL_CONSTANT_DATA_OFFSET) holds
+    * the GPU address of a copy of it */
+   void *constant_data;
+   unsigned constant_data_size;
 };
 
 enum agx_metal_status {

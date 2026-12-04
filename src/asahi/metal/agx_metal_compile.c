@@ -13,6 +13,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "agx_compile.h"
@@ -90,6 +91,13 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
       ralloc_free(ctx);
       return fail(memctx, why, "bindings", err);
    }
+   /* load_constant now reads through the table's constant slot; only
+    * air_to_nir makes constant data, so this is all of it (handed out below,
+    * once the compile has succeeded) */
+   const unsigned constant_data_size = nir->constant_data_size;
+   const void *constant_data =
+      constant_data_size ? ralloc_memdup(ctx, nir->constant_data, constant_data_size)
+                         : NULL;
    nir_validate_shader(nir, "after agx_metal_lower_bindings");
    /* stage I/O to intrinsics, as hk_lower_nir: an indexed input or output
     * becomes a select chain (constant coefficients on M5), then slots */
@@ -209,6 +217,17 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
    }
    if (!compiled)
       compiled = agx_compile_shader_nir(nir, &key, &out->part);
+   if (compiled && constant_data_size) {
+      out->constant_data = malloc(constant_data_size);
+      if (!out->constant_data) {
+         free(out->part.binary);
+         memset(&out->part, 0, sizeof(out->part));
+         ralloc_free(ctx);
+         return fail(memctx, why, "constant data", "out of memory");
+      }
+      memcpy(out->constant_data, constant_data, constant_data_size);
+      out->constant_data_size = constant_data_size;
+   }
    ralloc_free(ctx);
    if (!compiled)
       return fail(memctx, why, "agx", agx_last_compile_refusal());

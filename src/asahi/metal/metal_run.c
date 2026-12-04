@@ -7,11 +7,11 @@
  * agx_metal_compile, binds three buffers in the argument table (index 0: N
  * uints 0..N-1, index 1: N uints for the result, index 2: the uints
  * {5, 11}) and launches N threads in threadgroups of 64 the way Honeykrisp
- * launches an M5 kernel (hk_cmd_dispatch.c): the uniforms through the
- * state-loader program's uniform ranges, the kernel's constant program if
- * it has one, one direct CDM launch, the stream terminator, one compute
- * command to agxdrm. It prints the first results and checks them if CHECK
- * is given:
+ * launches an M5 kernel (hk_cmd_dispatch.c), through agx_metal_dispatch.h:
+ * the uniforms through the state-loader program's uniform ranges, the
+ * kernel's constant program if it has one, one direct CDM launch, the stream
+ * terminator, one compute command to agxdrm. It prints the first results and
+ * checks them if CHECK is given:
  *
  *   MUL,ADD   out[i] = i * MUL + ADD
  *   rev64     each group of 64 reversed: out[i] = (i & ~63) + 63 - (i & 63)
@@ -32,13 +32,10 @@
 #include <xf86drm.h>
 
 #include "agx_metal.h"
-#include "agx3_graphics_program.h"
-#include "asahi/genxml/agx3_cmdstream.h"
-#include "asahi/lib/agx3_compute_program_core.h"
+#include "agx_metal_dispatch.h"
 #include "asahi/lib/agx_bo.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_helpers.h"
-#include "asahi/lib/agx_ioto_program_core.h"
 #include "asahi/layout/layout.h"
 #include "asahi/vulkan/hk_native_descriptor_pack.h"
 #include "asahi/vulkan/hk_native_sampler.h"
@@ -169,31 +166,30 @@ main(int argc, char **argv)
       FAIL("not an M5 GPU (chip %u)", dev.chip);
    const uint32_t queue = agx_create_command_queue(&dev, DRM_ASAHI_PRIORITY_MEDIUM);
 
-   /* memory: the shader and its state-loader program in the USC window, the
-    * rest anywhere */
-   void *shader_map, *program_map, *cdm_map, *table_map, *uni_map, *in_map, *out_map;
-   struct agx_bo *shader_bo = bo_new(&dev, info->binary_size, 64,
-                                     AGX_BO_EXEC | AGX_BO_LOW_VA, "metal_run shader",
-                                     &shader_map);
-   struct agx_bo *program_bo = bo_new(&dev, AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE,
-                                      AGX_IOTO_PROGRAM_ALIGNMENT,
+   /* memory: the kernel and the launch's state-loader program in the USC
+    * window, the rest anywhere */
+   struct agx_metal_kernel kernel;
+   if (!agx_metal_kernel_upload(&dev, &sh, &kernel, &err))
+      FAIL("kernel upload: %s", err);
+   void *program_map, *cdm_map, *table_map, *uni_map, *in_map, *out_map;
+   struct agx_bo *program_bo = bo_new(&dev, AGX_METAL_LAUNCH_PROGRAM_SIZE,
+                                      AGX_METAL_LAUNCH_PROGRAM_ALIGN,
                                       AGX_BO_EXEC | AGX_BO_LOW_VA,
                                       "metal_run program", &program_map);
    struct agx_bo *cdm_bo = bo_new(&dev, 4096, 4096, 0, "metal_run CDM", &cdm_map);
    struct agx_bo *table_bo = bo_new(&dev, AGX_METAL_TABLE_SIZE, 64, 0,
                                     "metal_run argument table", &table_map);
-   struct agx_bo *uni_bo = bo_new(&dev, 64, 64, 0, "metal_run uniforms", &uni_map);
+   struct agx_bo *uni_bo = bo_new(&dev, AGX_METAL_LAUNCH_UNIFORMS_SIZE,
+                                  AGX_METAL_LAUNCH_UNIFORMS_ALIGN, 0, "metal_run uniforms",
+                                  &uni_map);
    struct agx_bo *in_bo = bo_new(&dev, n * 4, 64, 0, "metal_run in", &in_map);
    struct agx_bo *out_bo = bo_new(&dev, n * 4, 64, 0, "metal_run out", &out_map);
    void *k_map;
    struct agx_bo *k_bo = bo_new(&dev, 64, 64, 0, "metal_run constants", &k_map);
-   if (!shader_bo || !program_bo || !cdm_bo || !table_bo || !uni_bo || !in_bo ||
-       !out_bo || !k_bo)
+   if (!program_bo || !cdm_bo || !table_bo || !uni_bo || !in_bo || !out_bo || !k_bo)
       FAIL("buffer allocation failed");
    ((uint32_t *)k_map)[0] = 5;
    ((uint32_t *)k_map)[1] = 11;
-   memcpy(shader_map, sh.part.binary, info->binary_size);
-   const uint64_t shader_va = shader_bo->va->addr + info->main_offset;
 
    for (unsigned i = 0; i < n; i++) {
       ((uint32_t *)in_map)[i] = i;
@@ -208,6 +204,9 @@ main(int argc, char **argv)
    b0[3] = n * 4;
    b0[4] = k_bo->va->addr;
    b0[5] = 8;
+   /* and the kernel's constant data, if it has any */
+   const uint64_t constants = agx_metal_kernel_constant_data_va(&kernel);
+   memcpy((uint8_t *)table_map + AGX_METAL_CONSTANT_DATA_OFFSET, &constants, 8);
 
    /* Textures 0 and 1: 64 x N/64, linear; R32Uint holding i*2+1 and
     * R32Float holding i*4+3. The texture heap (32-byte native descriptors):
@@ -269,144 +268,41 @@ main(int argc, char **argv)
    const uint16_t sampler_index = 1;
    memcpy(srec + AGX_METAL_SAMPLER_HEAP_INDEX, &sampler_index, 2);
 
-   /* uniforms: the texture heap (halves 0..3), the sampler heap (4..7), the
-    * table's address at the kernel's table uniform */
-   uint16_t *halves = uni_map;
-   memcpy(&halves[AGX_METAL_TEXTURE_HEAP_UNIFORM], &theap_bo->va->addr, 8);
-   memcpy(&halves[AGX_METAL_TEXTURE_HEAP_UNIFORM + 4], &sheap_bo->va->addr, 8);
-   memcpy(&halves[sh.table_uniform], &table_bo->va->addr, 8);
-   struct agx3_ioto_uniform_range ranges[2] = { {
-      .start_halfs = 0,
-      .size_halfs = sh.table_uniform + 4,
-      .address = uni_bo->va->addr,
-   } };
-   unsigned nr_ranges = 1;
-   if (info->rodata.size_16) {
-      ranges[nr_ranges++] = (struct agx3_ioto_uniform_range){
-         .start_halfs = info->rodata.base_uniform,
-         .size_halfs = info->rodata.size_16,
-         .address = shader_bo->va->addr + info->rodata.offset,
-      };
-   }
-
-   /* the state-loader program and the launch, as hk_dispatch_precomp_m5 */
-   size_t capacity;
-   if (!agx3_g17g_graphics_program_bound(CHIP, ranges, nr_ranges, &capacity) ||
-       capacity > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
-      FAIL("program bound");
-   const uint32_t tg_bytes =
-      info->local_size ? MAX2(256u, ALIGN_POT(info->local_size, 64u)) : 0;
-   struct agx3_g17p_graphics_program_desc desc = {
+   /* the launch: the uniforms (the heaps and the table), the state-loader
+    * program with the constant program, the CDM launch of N threads in
+    * groups of LOCAL, the stream terminator (agx_metal_dispatch.h) */
+   const struct agx_metal_launch launch = {
+      .table_va = table_bo->va->addr,
+      .texture_heap_va = theap_bo->va->addr,
+      .sampler_heap_va = sheap_bo->va->addr,
+      .grid = { n, 1, 1 },
+      .threads_per_threadgroup = { LOCAL, 1, 1 },
+      .uniforms = uni_map,
+      .uniforms_va = uni_bo->va->addr,
+      .program = program_map,
       .program_va = program_bo->va->addr,
-      .shader_va = shader_va,
-      .uniform_ranges = ranges,
-      .uniform_range_count = nr_ranges,
-      .shader_binary_size = info->main_size,
-      .nr_gprs = MAX2(info->nr_gprs, info->nr_preamble_gprs),
-      .scratch_size = MAX2(info->scratch_size, info->agx3_spectpr_scratch_size),
-      .compiler_d_valid = info->agx3_staging_known,
-      .compiler_d = MAX2((uint32_t)info->agx3_staging_halfs * 2,
-                         (uint32_t)info->agx3_preamble_staging_halfs * 2),
-      .threadgroup_memory_size_B = tg_bytes,
    };
-   if (desc.scratch_size)
-      FAIL("kernels with scratch are not handled yet");
-   /* the constant program, run by the state loader before the launch, as
-    * hk_cmd_dispatch.c's M5 path */
-   if (info->has_preamble) {
-      desc.constant_program = (struct agx_ioto_constant_program){
-         .code = (const uint8_t *)sh.part.binary + info->preamble_offset,
-         .code_size = info->preamble_size,
-         .code_va = shader_bo->va->addr + info->preamble_offset,
-         .force_external = true,
-         .absolute_branch = true,
-         .request_prelude = info->agx3_preamble_uniform_inputs,
-      };
-      if (info->agx3_preamble_tps_inputs)
-         desc.cprog_inputs = &info->agx3_preamble_inputs;
-   }
-   struct agx3_g17p_graphics_program program;
-   if (!agx3_g17g_compute_program_generate(CHIP, &desc, &program))
-      FAIL("program generate");
-   memcpy(program_map, program.bytes, program.length);
-
-   struct agx3_g17p_native_compute_program_desc launch_desc = {
-      .program_va = program_bo->va->addr,
-      .shader_va = shader_va,
-   };
-   struct agx3_compute_program launch;
-   if (!agx3_cdm_direct_template_sources_compute(info->uses_resource_info_query,
-                                                 false, false,
-                                                 &launch_desc.launch_sources))
-      FAIL("launch sources");
-   /* the constant program's inputs and spills share the launch's
-    * thread-invariant spill frame (hk_cmd_dispatch.c) */
-   if (info->has_preamble) {
-      const unsigned frame = ALIGN_POT(MAX2((unsigned)info->agx3_preamble_inputs.storage_bytes,
-                                            info->preamble_scratch_size), 16);
-      launch_desc.launch_sources.ti_spill_bytes =
-         MAX2(launch_desc.launch_sources.ti_spill_bytes, frame);
-   }
-   if (!agx3_m5_native_compute_program_bind(CHIP, &launch_desc, &launch))
-      FAIL("launch bind");
-   struct agx3_compute_dispatch_sink sink = { .data = cdm_map, .capacity = 4096 };
-   const struct agx3_compute_direct_grid grid = {
-      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-      .size = { n, 1, 1 },
-      .local_size = { LOCAL, 1, 1 },
-      .dimensions = 1,
-   };
-   /* flags 5: the strong launch tail, with memory scope */
-   if (!agx3_m5_native_compute_dispatch_append(&launch, &grid, 5, &sink) ||
-       sink.length + AGX3_CDM_STREAM_TERMINATE_SIZE > 4096 ||
-       !agx3_cdm_stream_terminate_pack(CHIP, (uint8_t *)cdm_map + sink.length))
+   struct agx_metal_compute_resources resources;
+   size_t length = 0;
+   if (!agx_metal_launch_append(&dev, &kernel, &launch, cdm_map, 4096, &length,
+                                &resources, &err))
+      FAIL("launch: %s", err);
+   if (!agx_metal_cdm_terminate(&dev, cdm_map, 4096, &length))
       FAIL("CDM stream");
-   const uint64_t cdm_end = cdm_bo->va->addr + sink.length + AGX3_CDM_STREAM_TERMINATE_SIZE;
 
-   /* submit: the dispatch's storage (where the kernel asks for it), then the
-    * compute command (hk_queue.c) */
-   uint8_t payload[256];
-   size_t len = 0;
-   if (dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) {
-      const struct drm_asahi_cmd_header rh = {
-         .cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES,
-         .size = sizeof(struct drm_asahi_compute_program),
-         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
-         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
-      };
-      const struct drm_asahi_compute_program res = {
-         .primary_bytes = desc.scratch_size,
-         .threadgroup_bytes = tg_bytes,
-         .threads = LOCAL,
-      };
-      memcpy(payload + len, &rh, sizeof(rh));
-      len += sizeof(rh);
-      memcpy(payload + len, &res, sizeof(res));
-      len += sizeof(res);
-   }
-   const struct drm_asahi_cmd_header ch = agx_cmd_header(true, 0, 0);
-   const struct drm_asahi_cmd_compute cmd = {
-      .cdm_ctrl_stream_base = cdm_bo->va->addr,
-      .cdm_ctrl_stream_end = cdm_end,
+   /* submit: the dispatch's storage, then the compute command */
+   const struct agx_metal_cdm_stream stream = {
+      .base_va = cdm_bo->va->addr,
+      .end_va = cdm_bo->va->addr + length,
+      .resources = &resources,
+      .nr_resources = 1,
    };
-   memcpy(payload + len, &ch, sizeof(ch));
-   len += sizeof(ch);
-   memcpy(payload + len, &cmd, sizeof(cmd));
-   len += sizeof(cmd);
-
    uint32_t syncobj;
    if (drmSyncobjCreate(dev.fd, 0, &syncobj))
       FAIL("drmSyncobjCreate: %s", strerror(errno));
-   struct drm_asahi_sync sync = { .sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = syncobj };
-   struct drm_asahi_submit submit = {
-      .queue_id = queue,
-      .out_sync_count = 1,
-      .syncs = (uintptr_t)&sync,
-      .cmdbuf = (uintptr_t)payload,
-      .cmdbuf_size = len,
-   };
-   if (drmIoctl(dev.fd, DRM_IOCTL_ASAHI_SUBMIT, &submit))
-      FAIL("DRM_IOCTL_ASAHI_SUBMIT: %s", strerror(errno));
+   const int ret = agx_metal_submit(&dev, queue, &stream, 1, syncobj);
+   if (ret)
+      FAIL("DRM_IOCTL_ASAHI_SUBMIT: %s", strerror(ret));
    if (drmSyncobjWait(dev.fd, &syncobj, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
                       NULL))
       FAIL("drmSyncobjWait: %s", strerror(errno));

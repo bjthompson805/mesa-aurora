@@ -1,0 +1,622 @@
+/*
+ * Copyright 2026 the m5-metal authors
+ * SPDX-License-Identifier: MIT
+ *
+ * indium-agx: the device, its memory, buffers, libraries, functions and
+ * compute pipelines.
+ */
+
+#include "indium_agx.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+using namespace IndiumAgx;
+
+/* -- memory --------------------------------------------------------------- */
+
+GpuMemory::GpuMemory(std::shared_ptr<Device> device, size_t size, unsigned align, unsigned flags,
+                     const char *label)
+   : _device(std::move(device)) {
+   if (!agx_metal_bo_alloc(_device->agx(), size, align, flags, label, &_bo))
+      _bo = {};
+}
+
+GpuMemory::~GpuMemory() {
+   if (_bo.bo)
+      agx_metal_bo_free(_device->agx(), &_bo);
+}
+
+/* -- the device ----------------------------------------------------------- */
+
+Device::Device(struct agx_device *dev) : _dev(dev) {
+   _name = agx_metal_device_name(dev);
+   agx_metal_device_uuid(dev, _uuid.data());
+   _heapSize = agx_metal_gpu_heap_size();
+}
+
+Device::~Device() {
+   agx_metal_device_close(_dev);
+}
+
+void Device::allocated(size_t bytes) {
+   std::lock_guard<std::mutex> lock(_statsMutex);
+   _stats.allocatedBytes += bytes;
+   _stats.peakAllocatedBytes = std::max(_stats.peakAllocatedBytes, _stats.allocatedBytes);
+   _stats.liveAllocations++;
+   _stats.totalAllocations++;
+   _stats.totalAllocatedBytes += bytes;
+   /* one BO per allocation: the "memory objects" are the BOs */
+   _stats.liveMemoryObjects++;
+   _stats.totalMemoryObjects++;
+}
+
+void Device::released(size_t bytes) {
+   std::lock_guard<std::mutex> lock(_statsMutex);
+   _stats.allocatedBytes -= bytes;
+   _stats.liveAllocations--;
+   _stats.liveMemoryObjects--;
+}
+
+std::string Device::name() const {
+   /* agx_open_device's, e.g. "Apple M5 (G17G B0)" (agx_device.c:1147), hk's
+    * deviceName (hk_physical_device.c:1803); Metal.framework drops the
+    * parenthesised group (MTLDeviceInfo.h metalNameFromVulkanName) */
+   return _name;
+}
+
+uint32_t Device::vendorID() const {
+   /* hk_physical_device.c:1181 VK_VENDOR_ID_MESA */
+   return 0x10005;
+}
+
+uint32_t Device::deviceID() const {
+   /* hk_physical_device.c:1182-1183: the chip id on M5 */
+   return agx_metal_device_chip_id(_dev);
+}
+
+Indium::DeviceType Device::deviceType() const {
+   /* hk_physical_device.c:1184 */
+   return Indium::DeviceType::IntegratedGPU;
+}
+
+std::vector<Indium::MemoryHeap> Device::memoryHeaps() const {
+   /* hk's one heap, system memory, device-local (hk_physical_device.c:2384-2390) */
+   return { Indium::MemoryHeap { _heapSize, true } };
+}
+
+std::array<uint8_t, 16> Device::deviceUUID() const {
+   return _uuid;
+}
+
+std::optional<uint32_t> Device::memoryTypeIndex(uint32_t, Indium::StorageMode) const {
+   /* a Vulkan memory type index: there is no Vulkan device to import into */
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::memoryTypeIndex");
+   return std::nullopt;
+}
+
+uint64_t Device::recommendedMaxWorkingSetSize() const {
+   /* the heap's size (my choice: Indium's Vulkan device reports a budget) */
+   return _heapSize;
+}
+
+uint64_t Device::maxBufferLength() const {
+   /* hk's maxStorageBufferRange on M5 (hk_physical_device.c:1205-1218):
+    * offsets into a buffer stay below 2^31 */
+   return INT32_MAX;
+}
+
+Indium::Size Device::maxThreadsPerThreadgroup() const {
+   /* hk_physical_device.c:1364-1366 (M5: 1024 in every dimension) */
+   return Indium::Size { 1024, 1024, 1024 };
+}
+
+size_t Device::maxThreadgroupMemoryLength() const {
+   /* HK_MAX_SHARED_SIZE (hk_private.h:57), hk's maxComputeSharedMemorySize
+    * (hk_physical_device.c:1362) */
+   return 32 * 1024;
+}
+
+bool Device::supportsDepth24Stencil8PixelFormat() const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::supportsDepth24Stencil8PixelFormat (textures)");
+   return false;
+}
+
+bool Device::supportsPixelFormatSampling(Indium::PixelFormat, bool) const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::supportsPixelFormatSampling (textures)");
+   return false;
+}
+
+size_t Device::minimumLinearTextureAlignment(Indium::PixelFormat) const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::minimumLinearTextureAlignment (textures)");
+   return 0;
+}
+
+bool Device::supportsTextureSampleCount(uint32_t) const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::supportsTextureSampleCount (textures)");
+   return false;
+}
+
+uint64_t Device::currentAllocatedSize() const {
+   std::lock_guard<std::mutex> lock(_statsMutex);
+   return _stats.allocatedBytes;
+}
+
+Indium::DeviceStatistics Device::statistics() const {
+   std::lock_guard<std::mutex> lock(_statsMutex);
+   return _stats;
+}
+
+/* No GPU timestamps yet: as on a device without them, timing is off and
+ * enabling it does nothing (the interface's contract). */
+bool Device::supportsPipelineTiming() const { return false; }
+void Device::setPipelineTimingEnabled(bool) {}
+bool Device::pipelineTimingEnabled() const { return false; }
+std::vector<Indium::PipelineTiming> Device::pipelineTimings() const { return {}; }
+
+std::shared_ptr<Indium::CommandQueue> Device::newCommandQueue() {
+   /* UINT32_MAX: agx_create_command_queue's failure (agx_device.c) */
+   const uint32_t id = agx_metal_queue_create(_dev);
+   if (id == UINT32_MAX) {
+      log("newCommandQueue: agxdrm made no queue");
+      return nullptr;
+   }
+   return std::make_shared<CommandQueue>(shared_from_this(), id);
+}
+
+std::shared_ptr<Indium::RenderPipelineState> Device::newRenderPipelineState(const Indium::RenderPipelineDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newRenderPipelineState");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::ComputePipelineState> Device::newComputePipelineState(const Indium::ComputePipelineDescriptor &descriptor, Indium::PipelineOption options, std::shared_ptr<Indium::ComputePipelineReflection> reflection) {
+   if (descriptor.stageInputDescriptor || !descriptor.preloadedLibraries.empty() ||
+       descriptor.linkedFunctions || !descriptor.binaryArchives.empty() ||
+       descriptor.supportAddingBinaryFunctions || descriptor.supportIndirectCommandBuffers) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newComputePipelineState with stage input, linked "
+                                 "functions, binary archives or indirect command buffers");
+      return nullptr;
+   }
+   auto function = std::dynamic_pointer_cast<Function>(descriptor.computeFunction);
+   if (!function) {
+      log("newComputePipelineState: no function of this device");
+      return nullptr;
+   }
+   auto compiled = function->compiled();
+   if (!compiled) {
+      log("newComputePipelineState: %s did not compile: %s", function->name().c_str(),
+          function->compileError().c_str());
+      return nullptr;
+   }
+   if (function->functionType() != Indium::FunctionType::Kernel) {
+      log("newComputePipelineState: %s is not a kernel", function->name().c_str());
+      return nullptr;
+   }
+   if (options != Indium::PipelineOption::None || reflection)
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newComputePipelineState reflection");
+
+   struct agx_metal_kernel kernel;
+   const char *why = nullptr;
+   if (!agx_metal_kernel_upload(_dev, compiled->shader, &kernel, &why)) {
+      log("newComputePipelineState: %s: %s", function->name().c_str(), why);
+      return nullptr;
+   }
+   /* Metal kernels compile for any threadgroup size (air_to_nir sets
+    * workgroup_size_variable, air_to_nir.c:8840), so register allocation
+    * leaves room for 1024 threads (agx_register_allocate.c:3055-3071) */
+   size_t maxThreads = 1024;
+   if (descriptor.maxTotalThreadsPerThreadgroup)
+      maxThreads = std::min(maxThreads, descriptor.maxTotalThreadsPerThreadgroup);
+   return std::make_shared<ComputePipelineState>(shared_from_this(), compiled, kernel, maxThreads,
+                                                 descriptor.requiredThreadsPerThreadgroup,
+                                                 function->name());
+}
+
+std::shared_ptr<Indium::ComputePipelineState> Device::newComputePipelineState(std::shared_ptr<Indium::Function> computeFunction, Indium::PipelineOption options, std::shared_ptr<Indium::ComputePipelineReflection> reflection) {
+   Indium::ComputePipelineDescriptor descriptor;
+   descriptor.computeFunction = std::move(computeFunction);
+   return newComputePipelineState(descriptor, options, std::move(reflection));
+}
+
+static Indium::StorageMode storageModeOf(Indium::ResourceOptions options) {
+   return static_cast<Indium::StorageMode>((static_cast<size_t>(options) >> 4) & 0xf);
+}
+
+static Indium::HazardTrackingMode hazardTrackingModeOf(Indium::ResourceOptions options) {
+   auto mode = static_cast<Indium::HazardTrackingMode>((static_cast<size_t>(options) >> 8) & 0x3);
+   /* Default resolves to tracked for a resource not made from a heap
+    * (resource.hpp hazardTrackingMode) */
+   return mode == Indium::HazardTrackingMode::HazardTrackingModeDefault
+             ? Indium::HazardTrackingMode::HazardTrackingModeTracked
+             : mode;
+}
+
+std::shared_ptr<Indium::Buffer> Device::newBuffer(size_t length, Indium::ResourceOptions options) {
+   const auto storage = storageModeOf(options);
+   if (storage == Indium::StorageMode::Memoryless) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newBuffer (memoryless)");
+      return nullptr;
+   }
+   if (length > maxBufferLength()) {
+      log("newBuffer: %zu bytes is more than maxBufferLength", length);
+      return nullptr;
+   }
+   /* All memory is the system's (unified): every storage mode is a mapped
+    * BO, write-back unless the options ask for write-combining (hk's two
+    * memory types, see agx_metal_runtime.h). Alignment 64 (my choice: the
+    * argument table's, metal_run's). */
+   const bool writeCombined =
+      (static_cast<size_t>(options) & static_cast<size_t>(Indium::ResourceOptions::CPUCacheModeWriteCombined)) != 0;
+   auto memory = std::make_unique<GpuMemory>(shared_from_this(), length, 64,
+                                             writeCombined ? 0 : AGX_METAL_BO_CACHED,
+                                             "Metal buffer");
+   if (!memory->valid()) {
+      log("newBuffer: allocating %zu bytes failed", length);
+      return nullptr;
+   }
+   return std::make_shared<Buffer>(shared_from_this(), std::move(memory), length, options);
+}
+
+std::shared_ptr<Indium::Buffer> Device::newBuffer(const void *pointer, size_t length, Indium::ResourceOptions options) {
+   auto buffer = std::static_pointer_cast<Buffer>(newBuffer(length, options));
+   if (buffer && pointer && length) {
+      /* a private buffer has no contents() but its memory is mapped all the
+       * same, so the copy is the CPU's */
+      std::memcpy(buffer->mapping(), pointer, length);
+   }
+   return buffer;
+}
+
+bool Device::supportsBufferNoCopy() const {
+   return false;
+}
+
+std::shared_ptr<Indium::Buffer> Device::newBufferNoCopy(void *, size_t, Indium::ResourceOptions, std::function<void(void *, size_t)>) {
+   /* the contract's fallback (a copy, synchronized at commit and completion)
+    * is not written either */
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newBufferNoCopy");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Library> Device::newLibrary(const void *data, size_t length) {
+   /* what -newLibraryWithBytes: and -newLibraryWithURL: hand over: a
+    * .metallib's bytes (MTLDevice.mm). The library keeps a copy: the
+    * functions' bitcode points into it. */
+   if (!data || !length) {
+      log("newLibrary: no data");
+      return nullptr;
+   }
+   std::vector<uint8_t> bytes(static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + length);
+   const char *why = nullptr;
+   struct agx_metal_library *parsed = agx_metal_library_parse(bytes.data(), bytes.size(), &why);
+   if (!parsed) {
+      log("newLibrary: %s", why ? why : "not a metallib");
+      return nullptr;
+   }
+   return std::make_shared<Library>(shared_from_this(), std::move(bytes), parsed);
+}
+
+std::shared_ptr<Indium::Library> Device::newLibrary(const void *, size_t, const Indium::LibraryReflection &, std::string *errorMessage) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newLibrary (SPIR-V)");
+   if (errorMessage)
+      *errorMessage = "indium-agx: libraries from SPIR-V are not implemented";
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Heap> Device::newHeap(const Indium::HeapDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newHeap");
+   return nullptr;
+}
+
+Indium::SizeAndAlign Device::heapBufferSizeAndAlign(size_t, Indium::ResourceOptions) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::heapBufferSizeAndAlign (heaps)");
+   return {};
+}
+
+Indium::SizeAndAlign Device::heapTextureSizeAndAlign(const Indium::TextureDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::heapTextureSizeAndAlign (heaps)");
+   return {};
+}
+
+bool Device::supportsDMABufImport() const {
+   return false;
+}
+
+std::shared_ptr<Indium::Texture> Device::newTextureWithDMABuf(const Indium::TextureDescriptor &, int, uint64_t, uint64_t) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newTextureWithDMABuf");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::SamplerState> Device::newSamplerState(const Indium::SamplerDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newSamplerState");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::DepthStencilState> Device::newDepthStencilState(const Indium::DepthStencilDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newDepthStencilState");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Event> Device::newEvent() {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newEvent");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::SharedEvent> Device::newSharedEvent() {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newSharedEvent");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::SharedEvent> Device::newSharedEvent(const std::shared_ptr<Indium::SharedEventHandle> &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newSharedEvent (handle)");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Fence> Device::newFence() {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newFence");
+   return nullptr;
+}
+
+std::vector<Indium::CounterSet> Device::counterSets() const {
+   /* none: no GPU timestamps yet */
+   return {};
+}
+
+bool Device::supportsCounterSampling(Indium::CounterSamplingPoint) const {
+   return false;
+}
+
+std::shared_ptr<Indium::CounterSampleBuffer> Device::newCounterSampleBuffer(const Indium::CounterSampleBufferDescriptor &, Indium::CounterSampleBufferFailure *failure) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::newCounterSampleBuffer");
+   if (failure) {
+      failure->error = Indium::CounterSampleBufferError::Invalid;
+      failure->message = "indium-agx: counter sample buffers are not implemented";
+   }
+   return nullptr;
+}
+
+void Device::sampleTimestamps(uint64_t *cpuTimestamp, uint64_t *gpuTimestamp) {
+   /* the contract's fallback where the clocks are not correlated: the
+    * device's value from the host clock */
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   const uint64_t now = uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+   if (cpuTimestamp)
+      *cpuTimestamp = now;
+   if (gpuTimestamp)
+      *gpuTimestamp = now;
+}
+
+void Device::pollEvents(uint64_t timeoutNanoseconds) {
+   /* Nothing is delivered through the polling thread yet (shared events'
+    * notifications are its only use): sleep until woken or timed out, so
+    * Metal.framework's polling loop does not spin. */
+   std::unique_lock<std::mutex> lock(_pollMutex);
+   auto woken = [this] { return _wakeup; };
+   if (timeoutNanoseconds >= uint64_t(INT64_MAX))
+      _pollCondition.wait(lock, woken);
+   else
+      _pollCondition.wait_for(lock, std::chrono::nanoseconds(timeoutNanoseconds), woken);
+   _wakeup = false;
+}
+
+void Device::wakeupEventLoop() {
+   std::lock_guard<std::mutex> lock(_pollMutex);
+   _wakeup = true;
+   _pollCondition.notify_all();
+}
+
+bool Device::supportsPixelFormatMSAA(Indium::PixelFormat, uint32_t) const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::supportsPixelFormatMSAA (textures)");
+   return false;
+}
+
+uint32_t Device::maxPerStageDescriptorSamplers() const {
+   /* the argument table's sampler slots, Metal's 16 (agx_metal.h
+    * AGX_METAL_MAX_SAMPLERS) */
+   return 16;
+}
+
+Indium::Size Device::sparseTileSize(Indium::TextureType, Indium::PixelFormat, uint32_t, size_t) const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Device::sparseTileSize");
+   return Indium::Size { 0, 0, 0 };
+}
+
+/* -- buffers -------------------------------------------------------------- */
+
+Buffer::Buffer(std::shared_ptr<Device> device, std::unique_ptr<GpuMemory> memory, size_t length,
+               Indium::ResourceOptions options)
+   : _device(std::move(device)), _memory(std::move(memory)), _length(length),
+     _storageMode(storageModeOf(options)), _hazardTrackingMode(hazardTrackingModeOf(options)) {
+   _device->allocated(_memory->size());
+}
+
+Buffer::~Buffer() {
+   _device->released(_memory->size());
+}
+
+std::shared_ptr<Indium::Device> Buffer::device() { return _device; }
+size_t Buffer::length() const { return _length; }
+
+void *Buffer::contents() {
+   /* Metal's: none for private memory (deps/indium buffer.cpp too) */
+   if (_storageMode != Indium::StorageMode::Shared && _storageMode != Indium::StorageMode::Managed)
+      return nullptr;
+   return _memory->map();
+}
+
+void Buffer::didModifyRange(Indium::Range<size_t>) {
+   /* the memory is coherent: nothing to flush */
+}
+
+uint64_t Buffer::gpuAddress() { return _memory->va(); }
+
+std::shared_ptr<Indium::Texture> Buffer::newTexture(const Indium::TextureDescriptor &, size_t, size_t) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Buffer::newTexture");
+   return nullptr;
+}
+
+size_t Buffer::allocatedSize() { return _memory->size(); }
+
+Indium::HazardTrackingMode Buffer::hazardTrackingMode() const { return _hazardTrackingMode; }
+
+/* -- libraries and functions ---------------------------------------------- */
+
+Library::Library(std::shared_ptr<Device> device, std::vector<uint8_t> bytes, struct agx_metal_library *parsed)
+   : _device(std::move(device)), _bytes(std::move(bytes)), _parsed(parsed),
+     _compiled(agx_metal_library_count(parsed)) {}
+
+Library::~Library() {
+   agx_metal_library_free(_parsed);
+}
+
+/* Function INDEX compiled, once: for its stage (functionType), and so every
+ * function object and pipeline made of it shares the code. */
+Library::Compiled Library::compile(unsigned index) {
+   std::lock_guard<std::mutex> lock(_compiledMutex);
+   if (!_compiled[index]) {
+      auto entry = std::make_unique<Compiled>();
+      const void *bitcode;
+      size_t size;
+      agx_metal_library_bitcode(_parsed, index, &bitcode, &size);
+      char *why = nullptr;
+      auto shader = std::make_shared<CompiledShader>();
+      shader->shader = agx_metal_shader_compile(bitcode, size, false, &entry->stage, &why);
+      if (shader->shader)
+         entry->shader = std::move(shader);
+      else
+         entry->error = why ? why : "?";
+      free(why);
+      _compiled[index] = std::move(entry);
+   }
+   return *_compiled[index];
+}
+
+std::shared_ptr<Indium::Function> Library::newFunction(const std::string &name) {
+   const unsigned count = agx_metal_library_count(_parsed);
+   for (unsigned i = 0; i < count; i++) {
+      if (name != agx_metal_library_name(_parsed, i))
+         continue;
+      Compiled compiled = compile(i);
+      const std::string &error = compiled.error;
+      Indium::FunctionType type;
+      switch (compiled.stage) {
+      case AGX_METAL_STAGE_VERTEX: type = Indium::FunctionType::Vertex; break;
+      case AGX_METAL_STAGE_FRAGMENT: type = Indium::FunctionType::Fragment; break;
+      case AGX_METAL_STAGE_KERNEL: type = Indium::FunctionType::Kernel; break;
+      default:
+         /* the module did not get as far as its stage: the container's
+          * TYPE tag (air_metallib_type_name: 0 vertex, 1 fragment, 2 kernel,
+          * 4 visible, 6 intersection) */
+         switch (agx_metal_library_type(_parsed, i)) {
+         case 0: type = Indium::FunctionType::Vertex; break;
+         case 1: type = Indium::FunctionType::Fragment; break;
+         case 2: type = Indium::FunctionType::Kernel; break;
+         case 4: type = Indium::FunctionType::Visible; break;
+         case 6: type = Indium::FunctionType::Intersection; break;
+         default: type = Indium::FunctionType::Invalid; break;
+         }
+         break;
+      }
+      if (!compiled.shader)
+         log("%s: %s", name.c_str(), error.c_str());
+      return std::make_shared<Function>(_device, shared_from_this(), name, type, compiled.shader, error);
+   }
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Function> Library::newFunction(const std::string &name, const Indium::FunctionConstantValues &values, std::string *errorMessage) {
+   /* agx_metal_compile takes every function constant as zero for now */
+   if (!values.byIndex().empty() || !values.byName().empty()) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Library::newFunction with function constant values");
+      if (errorMessage)
+         *errorMessage = "indium-agx: function constant values are not implemented";
+      return nullptr;
+   }
+   return newFunction(name);
+}
+
+std::shared_ptr<Indium::Device> Library::device() { return _device; }
+
+std::vector<std::string> Library::functionNames() const {
+   std::vector<std::string> names;
+   const unsigned count = agx_metal_library_count(_parsed);
+   for (unsigned i = 0; i < count; i++)
+      names.emplace_back(agx_metal_library_name(_parsed, i));
+   return names;
+}
+
+Function::Function(std::shared_ptr<Device> device, std::shared_ptr<Library> library, const std::string &name,
+                   Indium::FunctionType type, std::shared_ptr<CompiledShader> compiled, const std::string &error)
+   : _device(std::move(device)), _library(std::move(library)), _type(type), _compiled(std::move(compiled)),
+     _error(error) {
+   _name = name;
+}
+
+std::shared_ptr<Indium::Device> Function::device() { return _device; }
+Indium::FunctionType Function::functionType() const { return _type; }
+
+const std::vector<Indium::ArgumentInfo> &Function::argumentInfo() const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Function::argumentInfo (reflection)");
+   return _arguments;
+}
+
+const std::vector<Indium::FunctionConstantInfo> &Function::functionConstants() const {
+   INDIUM_AGX_NOT_IMPLEMENTED("Function::functionConstants (reflection)");
+   return _constants;
+}
+
+/* -- compute pipelines ---------------------------------------------------- */
+
+ComputePipelineState::ComputePipelineState(std::shared_ptr<Device> device, std::shared_ptr<CompiledShader> compiled,
+                                           const struct agx_metal_kernel &kernel, size_t maxTotalThreads,
+                                           Indium::Size requiredThreads, std::string name)
+   : _device(std::move(device)), _compiled(std::move(compiled)), _kernel(kernel), _name(std::move(name)) {
+   _maxTotalThreadsPerThreadgroup = maxTotalThreads;
+   /* hk's subgroupSize (hk_physical_device.c:1436): AGX runs 32 threads in
+    * a SIMD group */
+   _threadExecutionWidth = 32;
+   _staticThreadgroupMemoryLength = agx_metal_kernel_threadgroup_memory(&_kernel);
+   _supportIndirectCommandBuffers = false;
+   _requiredThreadsPerThreadgroup = requiredThreads;
+}
+
+ComputePipelineState::~ComputePipelineState() {
+   agx_metal_kernel_release(_device->agx(), &_kernel);
+}
+
+std::shared_ptr<Indium::Device> ComputePipelineState::device() { return _device; }
+
+size_t ComputePipelineState::imageblockMemoryLength(Indium::Size) {
+   INDIUM_AGX_NOT_IMPLEMENTED("ComputePipelineState::imageblockMemoryLength");
+   return 0;
+}
+
+std::shared_ptr<Indium::FunctionHandle> ComputePipelineState::functionHandle(std::shared_ptr<Indium::Function>) {
+   INDIUM_AGX_NOT_IMPLEMENTED("ComputePipelineState::functionHandle");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::ComputePipelineState> ComputePipelineState::newComputePipelineState(const std::vector<std::shared_ptr<Indium::Function>> &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("ComputePipelineState::newComputePipelineState");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::VisibleFunctionTable> ComputePipelineState::newVisibleFunctionTable(const Indium::VisibleFunctionTableDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("ComputePipelineState::newVisibleFunctionTable");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::IntersectionFunctionTable> ComputePipelineState::newIntersectionFunctionTable(const Indium::IntersectionFunctionTableDescriptor &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("ComputePipelineState::newIntersectionFunctionTable");
+   return nullptr;
+}
