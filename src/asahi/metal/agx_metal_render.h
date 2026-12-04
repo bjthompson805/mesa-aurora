@@ -13,7 +13,7 @@
  *
  * Handled: up to eight colour targets in the layouts the M5's tile programs
  * take (agx_g17p_rt0_tile_layout_supported, as Honeykrisp), an optional
- * Depth32Float attachment, one sample, blend constants, any number of
+ * Depth32Float and/or S8 stencil attachment, one sample, blend constants, any number of
  * draws, indexed or not, instanced. Anything else is refused with a reason,
  * never approximated.
  */
@@ -108,6 +108,7 @@ struct agx_metal_render_pipeline_desc {
    enum pipe_format colour_formats[AGX_METAL_MAX_COLOUR_TARGETS];
    struct agx_metal_blend blend[AGX_METAL_MAX_COLOUR_TARGETS];
    enum pipe_format depth_format;  /* PIPE_FORMAT_NONE or Z32_FLOAT */
+   bool stencil;                   /* an S8 stencil attachment */
    unsigned samples;               /* 1 */
 };
 
@@ -142,12 +143,16 @@ struct agx_metal_attachment {
    enum agx_metal_store store;
    float clear_colour[4];
    float clear_depth;
+   uint8_t clear_stencil;
 };
 
 struct agx_metal_pass_desc {
    /* the colour attachments by Metal index (layout NULL: none) */
    struct agx_metal_attachment colour[AGX_METAL_MAX_COLOUR_TARGETS];
    struct agx_metal_attachment depth;
+   /* an S8_UINT plane (Stencil8, or Depth32Float_Stencil8's second plane:
+    * base is that plane's address) */
+   struct agx_metal_attachment stencil;
    uint32_t width, height; /* the render area: the attachments' size */
 };
 
@@ -158,6 +163,20 @@ struct agx_metal_depth_state {
    bool enable;
    bool write;
    unsigned compare;
+};
+
+/* one face's stencil test: MTLStencilDescriptor (compare: MTLCompareFunction,
+ * the operations MTLStencilOperation, both numbered as the hardware's) */
+struct agx_metal_stencil_face {
+   unsigned compare;
+   unsigned stencil_fail, depth_fail, depth_pass;
+   uint8_t read_mask, write_mask;
+   uint8_t reference;
+};
+
+struct agx_metal_stencil_state {
+   bool enable;
+   struct agx_metal_stencil_face front, back;
 };
 
 enum agx_metal_primitive {
@@ -187,6 +206,7 @@ struct agx_metal_draw {
    /* the blend colour (setBlendColor) the blend constant factors read */
    float blend_constant[4];
    struct agx_metal_depth_state depth;
+   struct agx_metal_stencil_state stencil;
    enum agx_metal_primitive primitive;
    uint32_t vertex_start, vertex_count;
    uint32_t instance_count, base_instance;

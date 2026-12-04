@@ -42,7 +42,13 @@ struct agx_metal_image {
    enum agx_metal_image_type type;
    enum pipe_format format;
    uint8_t swizzle[4]; /* pipe_swizzle */
+   /* plane 0: the colour, depth or (Stencil8) stencil plane */
    struct ail_layout layout;
+   /* Depth32Float_Stencil8's stencil plane, after the depth plane at a
+    * 128-byte boundary (hk_image.c:1679-1691, hk_image_implicit_plane_range) */
+   bool has_stencil_plane;
+   struct ail_layout stencil_layout;
+   uint64_t stencil_offset_B;
 };
 
 /* -- images --------------------------------------------------------------- */
@@ -72,8 +78,21 @@ pipe_format_of(unsigned mtl)
    /* Depth32Float (SDK MTLPixelFormat.h:143): VK_FORMAT_D32_SFLOAT's
     * Z32_FLOAT, as hk lays out a depth image (hk_image.c:1620-1647) */
    case 252: return PIPE_FORMAT_Z32_FLOAT;
+   /* Stencil8 (MTLPixelFormat.h:145): VK_FORMAT_S8_UINT */
+   case 253: return PIPE_FORMAT_S8_UINT;
+   /* Depth32Float_Stencil8 (MTLPixelFormat.h:150): VK_FORMAT_D32_SFLOAT_S8_UINT,
+    * which hk splits into a Z32_FLOAT plane and an S8_UINT one (hk_image.c
+    * 455-460); this is the depth plane's, the stencil plane is added */
+   case 260: return PIPE_FORMAT_Z32_FLOAT;
    default:  return PIPE_FORMAT_NONE;
    }
+}
+
+/* whether the MTLPixelFormat has a stencil plane after its depth plane */
+static bool
+has_stencil_plane(unsigned mtl)
+{
+   return mtl == 260;
 }
 
 unsigned
@@ -98,6 +117,26 @@ uint32_t
 agx_metal_image_wsi_stride(const struct agx_metal_image *image)
 {
    return ail_get_wsi_stride_B(&image->layout, 0);
+}
+
+const struct ail_layout *
+agx_metal_image_stencil_layout(const struct agx_metal_image *image, uint64_t *offset_B)
+{
+   if (image->has_stencil_plane) {
+      *offset_B = image->stencil_offset_B;
+      return &image->stencil_layout;
+   }
+   if (image->format == PIPE_FORMAT_S8_UINT) {
+      *offset_B = 0;
+      return &image->layout;
+   }
+   return NULL;
+}
+
+bool
+agx_metal_image_has_depth(const struct agx_metal_image *image)
+{
+   return util_format_has_depth(util_format_description(image->format));
 }
 
 /* MTLTextureSwizzle -> pipe_swizzle, as hk_image_view.c vk_swizzle_to_pipe
@@ -183,6 +222,13 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
       .renderable = true,
    };
    ail_make_miptree(&image->layout);
+   if (has_stencil_plane(info->pixel_format)) {
+      image->has_stencil_plane = true;
+      image->stencil_layout = image->layout;
+      image->stencil_layout.format = PIPE_FORMAT_S8_UINT;
+      ail_make_miptree(&image->stencil_layout);
+      image->stencil_offset_B = ALIGN_POT(image->layout.size_B, 128); /* HK_IMAGE_PLANE_ALIGN_B */
+   }
    return image;
 }
 
@@ -195,6 +241,8 @@ agx_metal_image_free(struct agx_metal_image *image)
 uint64_t
 agx_metal_image_size(const struct agx_metal_image *image)
 {
+   if (image->has_stencil_plane)
+      return image->stencil_offset_B + image->stencil_layout.size_B;
    return image->layout.size_B;
 }
 

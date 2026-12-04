@@ -721,6 +721,112 @@ namespace {
       return ok && !bad;
    }
 
+   /* the stencil test, on a Depth32Float_Stencil8 texture as both the depth
+    * and the stencil attachment (stencil cleared to 0): tri_vs with colour
+    * writes off and stencil Always/Replace (reference 7) marks the texels
+    * x < y; a full quad (tri_vs_depth, z 0.5) with Equal 7 draws green
+    * there. A second pass loads colour and stencil and draws a red quad
+    * with NotEqual 7: x < y green, x > y red. */
+   bool testRenderStencil() {
+      const auto ds = Indium::PixelFormat::Depth32Float_Stencil8;
+      auto markDesc = colourTarget();
+      markDesc.colorAttachments[0].writeMask = Indium::ColorWriteMask::None;
+      markDesc.depthAttachmentPixelFormat = ds;
+      markDesc.stencilAttachmentPixelFormat = ds;
+      auto mark = renderPipeline("tri_vs", "tri_fs_colour", markDesc);
+      auto quadDesc = colourTarget();
+      quadDesc.depthAttachmentPixelFormat = ds;
+      quadDesc.stencilAttachmentPixelFormat = ds;
+      Indium::VertexDescriptor vd;
+      vd.attributes[0] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::Float3, 0, 0 };
+      vd.attributes[1] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::UChar4Normalized, 12, 0 };
+      vd.layouts[0] = Indium::VertexBufferLayoutDescriptor { 16, Indium::VertexStepFunction::PerVertex, 1 };
+      quadDesc.vertexDescriptor = vd;
+      auto quad = renderPipeline("tri_vs_depth", "tri_fs_colour", quadDesc);
+
+      const auto stencilState = [](Indium::CompareFunction compare, Indium::StencilOperation pass) {
+         Indium::DepthStencilDescriptor d {};
+         d.depthCompareFunction = Indium::CompareFunction::Always;
+         d.depthWriteEnabled = false;
+         Indium::StencilDescriptor s {};
+         s.stencilCompareFunction = compare;
+         s.depthStencilPassOperation = pass;
+         d.frontFaceStencil = s;
+         d.backFaceStencil = s;
+         return device->newDepthStencilState(d);
+      };
+      auto replace = stencilState(Indium::CompareFunction::Always, Indium::StencilOperation::Replace);
+      auto equal = stencilState(Indium::CompareFunction::Equal, Indium::StencilOperation::Keep);
+      auto notEqual = stencilState(Indium::CompareFunction::NotEqual, Indium::StencilOperation::Keep);
+
+      auto colour = target(Indium::PixelFormat::RGBA8Unorm);
+      auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(ds, S, S, false);
+      descriptor.usage = Indium::TextureUsage::RenderTarget;
+      descriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
+      auto depthStencil = device->newTexture(descriptor);
+      struct Vertex {
+         float x, y, z;
+         uint32_t rgba;
+      };
+      const Vertex green[4] = {{-1, -1, 0.5f, rgba(0, 255, 0, 255)}, {1, -1, 0.5f, rgba(0, 255, 0, 255)},
+                               {-1, 1, 0.5f, rgba(0, 255, 0, 255)}, {1, 1, 0.5f, rgba(0, 255, 0, 255)}};
+      Vertex red[4];
+      for (int i = 0; i < 4; i++) {
+         red[i] = green[i];
+         red[i].rgba = rgba(255, 0, 0, 255);
+      }
+      if (!mark || !quad || !replace || !equal || !notEqual || !colour || !depthStencil) {
+         std::printf("render_stencil: setup failed\n");
+         return false;
+      }
+
+      auto rp = pass(colour, Indium::LoadAction::Clear);
+      Indium::RenderPassDepthAttachmentDescriptor da {};
+      da.texture = depthStencil;
+      da.loadAction = Indium::LoadAction::Clear;
+      da.storeAction = Indium::StoreAction::Store;
+      da.clearDepth = 1.0;
+      rp.depthAttachment = da;
+      Indium::RenderPassStencilAttachmentDescriptor sa {};
+      sa.texture = depthStencil;
+      sa.loadAction = Indium::LoadAction::Clear;
+      sa.storeAction = Indium::StoreAction::Store;
+      sa.clearStencil = 0;
+      rp.stencilAttachment = sa;
+
+      auto buffer = queue->commandBuffer();
+      auto first = buffer->renderCommandEncoder(rp);
+      if (!first)
+         return false;
+      first->setRenderPipelineState(mark);
+      first->setDepthStencilState(replace);
+      first->setStencilReferenceValue(7);
+      first->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      first->setRenderPipelineState(quad);
+      first->setDepthStencilState(equal);
+      first->setVertexBytes(green, sizeof(green), 0);
+      first->drawPrimitives(Indium::PrimitiveType::TriangleStrip, 0, 4);
+      first->endEncoding();
+
+      rp.colorAttachments[0].loadAction = Indium::LoadAction::Load;
+      rp.depthAttachment->loadAction = Indium::LoadAction::Load;
+      rp.stencilAttachment->loadAction = Indium::LoadAction::Load;
+      auto second = buffer->renderCommandEncoder(rp);
+      if (!second)
+         return false;
+      second->setRenderPipelineState(quad);
+      second->setDepthStencilState(notEqual);
+      second->setStencilReferenceValue(7);
+      second->setVertexBytes(red, sizeof(red), 0);
+      second->drawPrimitives(Indium::PrimitiveType::TriangleStrip, 0, 4);
+      second->endEncoding();
+      if (!run(buffer, "render_stencil"))
+         return false;
+      return checkTexels("render_stencil", texels(colour), [](unsigned x, unsigned y) {
+         return x < y ? rgba(0, 255, 0, 255) : rgba(255, 0, 0, 255);
+      }, 0, true);
+   }
+
    /* the blend colour: tri_vs + tri_fs_blend (1, 0.5, 0.25, 0.5) blended
     * BlendColor / Zero (alpha BlendAlpha / Zero) with setBlendColor(0.5, 1,
     * 0.5, 0.5): the covered texels (x < y) are (128, 128, 32, 64), the rest
@@ -901,6 +1007,7 @@ int main(int argc, char **argv) {
          ok = testRenderBlendColor() && ok;
          ok = testRenderMRT() && ok;
          ok = testRenderMRT4() && ok;
+         ok = testRenderStencil() && ok;
       }
       triLibrary.reset();
    }

@@ -326,6 +326,11 @@ void Texture::checkCopy(const char *method, const Indium::Region &region, size_t
       throw std::runtime_error("Invalid usage of " + name + " on non-managed and non-shared texture");
    if (level >= _descriptor.mipmapLevelCount || slice >= _descriptor.arrayLength)
       throw std::runtime_error("Invalid level or slice for " + name);
+   /* a depth plane and a stencil plane (Depth32Float_Stencil8) are no one
+    * region of texels: not copied this way (my choice) */
+   uint64_t stencilOffset;
+   if (agx_metal_image_stencil_layout(_image, &stencilOffset) && agx_metal_image_has_depth(_image))
+      throw std::runtime_error(name + " of a combined depth/stencil texture is not handled");
    const size_t levelWidth = std::max<size_t>(_descriptor.width >> level, 1);
    const size_t levelHeight = std::max<size_t>(_descriptor.height >> level, 1);
    if (region.origin.z != 0 || region.size.depth > 1 ||

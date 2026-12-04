@@ -362,10 +362,16 @@ std::shared_ptr<Indium::Texture> Device::newTextureWithDMABuf(const Indium::Text
 }
 
 std::shared_ptr<Indium::DepthStencilState> Device::newDepthStencilState(const Indium::DepthStencilDescriptor &descriptor) {
-   /* stencil is not handled yet (agx_metal_render.h v1): refused */
-   if (descriptor.frontFaceStencil || descriptor.backFaceStencil) {
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newDepthStencilState with stencil");
-      return nullptr;
+   /* the faces' operations and functions are numbered as the hardware's
+    * (agx_metal_render.h agx_metal_stencil_face): only the range is checked */
+   for (const auto *face : {&descriptor.frontFaceStencil, &descriptor.backFaceStencil}) {
+      if (*face && (unsigned((*face)->stencilCompareFunction) > 7 ||
+                    unsigned((*face)->stencilFailureOperation) > 7 ||
+                    unsigned((*face)->depthFailureOperation) > 7 ||
+                    unsigned((*face)->depthStencilPassOperation) > 7)) {
+         log("newDepthStencilState: a stencil function or operation out of range");
+         return nullptr;
+      }
    }
    return std::make_shared<DepthStencilState>(shared_from_this(), descriptor);
 }

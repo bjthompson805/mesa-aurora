@@ -972,6 +972,9 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
       REFUSE("a pass without a colour attachment is not handled yet");
    if (desc->depth.layout && desc->depth.format != PIPE_FORMAT_Z32_FLOAT)
       REFUSE("depth formats other than Depth32Float are not handled yet");
+   if (desc->stencil.layout && (desc->stencil.layout->format != PIPE_FORMAT_S8_UINT ||
+                                desc->stencil.layout->sample_count_sa != 1))
+      REFUSE("a stencil attachment other than a one-sample S8 plane");
    if (!desc->width || !desc->height)
       REFUSE("empty render area");
 
@@ -1055,6 +1058,25 @@ stencil_face_disabled(void)
       cfg.depth_pass = AGX_STENCIL_OP_KEEP;
       cfg.depth_fail = AGX_STENCIL_OP_KEEP;
       cfg.stencil_fail = AGX_STENCIL_OP_KEEP;
+   }
+   return packed.opaque[0];
+}
+
+/* hk_pack_stencil_face for an enabled test: Metal's compare functions and
+ * stencil operations are numbered as Vulkan's, which hk_cmd_draw.c casts to
+ * AGX_ZS_FUNC / AGX_STENCIL_OP (translate_compare_op, translate_stencil_op
+ * with their static_asserts, 7820-7845) */
+static uint32_t
+stencil_face(const struct agx_metal_stencil_face *f)
+{
+   struct agx_fragment_stencil_packed packed;
+   agx_pack(&packed, FRAGMENT_STENCIL, cfg) {
+      cfg.compare = (enum agx_zs_func)f->compare;
+      cfg.write_mask = f->write_mask;
+      cfg.read_mask = f->read_mask;
+      cfg.depth_pass = (enum agx_stencil_op)f->depth_pass;
+      cfg.depth_fail = (enum agx_stencil_op)f->depth_fail;
+      cfg.stencil_fail = (enum agx_stencil_op)f->stencil_fail;
    }
    return packed.opaque[0];
 }
@@ -1215,7 +1237,8 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
 
    if (pass->failed)
       REFUSE("the pass already failed");
-   bool formats_match = (p->desc.depth_format != PIPE_FORMAT_NONE) == (pass->desc.depth.layout != NULL);
+   bool formats_match = (p->desc.depth_format != PIPE_FORMAT_NONE) == (pass->desc.depth.layout != NULL) &&
+                        p->desc.stencil == (pass->desc.stencil.layout != NULL);
    for (unsigned rt = 0; rt < AGX_METAL_MAX_COLOUR_TARGETS; ++rt) {
       const enum pipe_format in_pass =
          pass->desc.colour[rt].layout ? pass->desc.colour[rt].format : PIPE_FORMAT_NONE;
@@ -1556,9 +1579,14 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
    fields.depth_active = depth_active;
    fields.depth_compare = depth_active ? d->depth.compare : 0;
    fields.depth_write = depth_active && d->depth.write;
-   fields.stencil_active = false;
-   fields.front_stencil = stencil_face_disabled();
-   fields.back_stencil = stencil_face_disabled();
+   /* 9533-9544, 9766-9772: the stencil test with a stencil attachment
+    * (hk_stencil_test_enabled), S8's eight mask and reference bits */
+   const bool stencil_active = pass->desc.stencil.layout && d->stencil.enable;
+   fields.stencil_active = stencil_active;
+   fields.front_stencil_reference = stencil_active ? d->stencil.front.reference : 0;
+   fields.back_stencil_reference = stencil_active ? d->stencil.back.reference : 0;
+   fields.front_stencil = stencil_active ? stencil_face(&d->stencil.front) : stencil_face_disabled();
+   fields.back_stencil = stencil_active ? stencil_face(&d->stencil.back) : stencil_face_disabled();
    struct agx_ppp_hal300_graphics_core state;
    if (!agx_ppp_hal300_graphics_core_pack(CHIP, &fields, &state))
       REFUSE("HAL300 graphics core refused");
@@ -1732,11 +1760,26 @@ agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
     * LOAD; partial renders reload it (my choice: one word for the pass, the
     * partial form when loading) */
    const struct agx_metal_attachment *z = &pass->desc.depth;
+   const struct agx_metal_attachment *s = &pass->desc.stencil;
    struct agx_zls_control_packed zls_control;
    struct agx_zls zls = {.z_store = z->layout != NULL,
-                         .z_load = z->layout && z->load == AGX_METAL_LOAD};
-   agx_pack_zls_control(&zls_control, z->layout, NULL, &zls);
+                         .z_load = z->layout && z->load == AGX_METAL_LOAD,
+                         /* 3094-3104: the stencil store is forced too */
+                         .s_store = s->layout != NULL,
+                         .s_load = s->layout && s->load == AGX_METAL_LOAD};
+   agx_pack_zls_control(&zls_control, z->layout, s->layout, &zls);
    memcpy(&cmd.zls_ctrl, &zls_control, sizeof(zls_control));
+   /* the stencil attachment: hk_begin_rendering 4875-4929 */
+   uint64_t stencil_base = 0;
+   uint32_t stencil_stride = 0;
+   if (s->layout) {
+      stencil_base = s->base + ail_get_layer_level_B(s->layout, s->layer, s->level);
+      const unsigned pages = s->layout->layer_stride_B / AIL_PAGESIZE;
+      stencil_stride = pages ? ((pages - 1) << 14) | 1 : 0; /* 4893-4910 */
+      cmd.isp_bgobjvals |= s->clear_stencil;                /* 4928 */
+   }
+   cmd.stencil.base = stencil_base;
+   cmd.stencil.stride = stencil_stride;
    uint64_t depth_base = 0;
    uint32_t depth_stride = 0, clear_depth = 0, zls_w = 0, zls_h = 0;
    if (z->layout) {
@@ -1747,10 +1790,14 @@ agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
       zls_w = pass->desc.width;
       zls_h = pass->desc.height;
    }
+   if (s->layout) {
+      zls_w = pass->desc.width;
+      zls_h = pass->desc.height;
+   }
    cmd.depth.base = depth_base;
    cmd.depth.stride = depth_stride;
-   cmd.isp_zls_pixels = hk_drm_m5_zls_pixels(zls_w, zls_h, depth_base, 0, 0, 0);
-   cmd.isp_bgobjdepth = hk_drm_g17p_depth_clear(clear_depth, depth_base, 0, 0, 0);
+   cmd.isp_zls_pixels = hk_drm_m5_zls_pixels(zls_w, zls_h, depth_base, 0, stencil_base, 0);
+   cmd.isp_bgobjdepth = hk_drm_g17p_depth_clear(clear_depth, depth_base, 0, stencil_base, 0);
    agx_tilebuffer_set_drm_cmd(&cmd, tib);
    cmd.samples = MAX2(tib->nr_samples, 1);
    cmd.layers = 1;

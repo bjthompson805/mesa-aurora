@@ -63,6 +63,12 @@ unsigned agx_metal_image_pipe_format(const struct agx_metal_image *image);
  * with: ail_get_wsi_stride_B, what an importer checks (agx_pipe.c
  * agx_resource_from_handle) */
 uint32_t agx_metal_image_wsi_stride(const struct agx_metal_image *image);
+/* the stencil plane (Depth32Float_Stencil8's second plane, or Stencil8's
+ * only one) and its offset from the image's start, or NULL */
+const struct ail_layout *agx_metal_image_stencil_layout(const struct agx_metal_image *image,
+                                                        uint64_t *offset_B);
+/* whether plane 0 is a depth plane */
+bool agx_metal_image_has_depth(const struct agx_metal_image *image);
 /* an MTLPixelFormat's pipe format, PIPE_FORMAT_NONE (0) when not handled */
 unsigned agx_metal_pixel_format_to_pipe(unsigned pixel_format);
 

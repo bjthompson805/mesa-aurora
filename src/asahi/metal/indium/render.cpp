@@ -59,10 +59,18 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
       return nullptr;
    }
    if (!d.rasterizationEnabled || d.rasterSampleCount > 1 || d.alphaToCoverageEnabled ||
-       d.alphaToOneEnabled || d.stencilAttachmentPixelFormat != Indium::PixelFormat::Invalid ||
-       d.vertexLinkedFunctions || d.fragmentLinkedFunctions || !d.binaryArchives.empty()) {
+       d.alphaToOneEnabled || d.vertexLinkedFunctions || d.fragmentLinkedFunctions ||
+       !d.binaryArchives.empty()) {
       INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with rasterization off, multisampling, "
-                                 "alpha to coverage/one, stencil, linked functions or archives");
+                                 "alpha to coverage/one, linked functions or archives");
+      return nullptr;
+   }
+   /* the stencil attachment: Stencil8 or Depth32Float_Stencil8's stencil */
+   const auto sf = d.stencilAttachmentPixelFormat;
+   if (sf != Indium::PixelFormat::Invalid && sf != Indium::PixelFormat::Stencil8 &&
+       sf != Indium::PixelFormat::Depth32Float_Stencil8) {
+      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with a stencil format other than "
+                                 "Stencil8 or Depth32Float_Stencil8");
       return nullptr;
    }
 
@@ -111,10 +119,12 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
    if (d.depthAttachmentPixelFormat != Indium::PixelFormat::Invalid) {
       desc.depth_format = (enum pipe_format)agx_metal_pixel_format_to_pipe(unsigned(d.depthAttachmentPixelFormat));
       if (desc.depth_format != PIPE_FORMAT_Z32_FLOAT) {
-         INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with a depth format other than Depth32Float");
+         INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with a depth format other than "
+                                    "Depth32Float or Depth32Float_Stencil8");
          return nullptr;
       }
    }
+   desc.stencil = sf != Indium::PixelFormat::Invalid;
 
    /* the vertex descriptor */
    if (d.vertexDescriptor) {
@@ -215,14 +225,10 @@ uint64_t RenderCommandEncoder::alloc(enum agx_metal_mem_kind kind, size_t size, 
    return b.memory->va() + at;
 }
 
-/* the attachments (agx_metal_render.h: colour targets, an optional
- * Depth32Float attachment, one sample, one layer) */
+/* the attachments (agx_metal_render.h: colour targets, optional depth and
+ * stencil attachments, one sample, one layer) */
 bool RenderCommandEncoder::init() {
    const auto &d = _descriptor;
-   if (d.stencilAttachment && d.stencilAttachment->texture) {
-      INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with a stencil attachment");
-      return false;
-   }
    if (d.visibilityResultBuffer || d.rasterizationRateMap || !d.sampleBufferAttachments.empty() ||
        d.renderTargetArrayLength > 1) {
       INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with visibility results, rate maps, "
@@ -275,9 +281,12 @@ bool RenderCommandEncoder::init() {
 
    if (d.depthAttachment && d.depthAttachment->texture) {
       auto depth = std::dynamic_pointer_cast<Texture>(d.depthAttachment->texture);
-      if (!depth || depth->pixelFormat() != Indium::PixelFormat::Depth32Float || d.depthAttachment->slice ||
-          d.depthAttachment->level) {
-         INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with a depth attachment other than a Depth32Float level 0");
+      if (!depth || !agx_metal_image_has_depth(depth->image()) ||
+          (depth->pixelFormat() != Indium::PixelFormat::Depth32Float &&
+           depth->pixelFormat() != Indium::PixelFormat::Depth32Float_Stencil8) ||
+          d.depthAttachment->slice || d.depthAttachment->level) {
+         INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with a depth attachment other than a "
+                                    "Depth32Float(_Stencil8) level 0");
          return false;
       }
       pass.depth.layout = agx_metal_image_layout(depth->image());
@@ -287,6 +296,24 @@ bool RenderCommandEncoder::init() {
       pass.depth.store = AGX_METAL_STORE;
       pass.depth.clear_depth = float(d.depthAttachment->clearDepth);
       _retained.push_back(depth);
+   }
+
+   if (d.stencilAttachment && d.stencilAttachment->texture) {
+      auto stencil = std::dynamic_pointer_cast<Texture>(d.stencilAttachment->texture);
+      uint64_t offset = 0;
+      const struct ail_layout *layout = stencil ? agx_metal_image_stencil_layout(stencil->image(), &offset) : nullptr;
+      if (!layout || d.stencilAttachment->slice || d.stencilAttachment->level) {
+         INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with a stencil attachment other than a "
+                                    "Stencil8 or Depth32Float_Stencil8 level 0");
+         return false;
+      }
+      pass.stencil.layout = layout;
+      pass.stencil.base = stencil->va() + offset;
+      pass.stencil.format = PIPE_FORMAT_S8_UINT;
+      pass.stencil.load = d.stencilAttachment->loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
+      pass.stencil.store = AGX_METAL_STORE;
+      pass.stencil.clear_stencil = uint8_t(d.stencilAttachment->clearStencil);
+      _retained.push_back(stencil);
    }
 
    /* Metal's defaults: the viewport is the whole target, no scissor */
@@ -403,12 +430,13 @@ void RenderCommandEncoder::setDepthStencilState(const std::shared_ptr<Indium::De
       log("setDepthStencilState: not a state of this device");
 }
 
-void RenderCommandEncoder::setStencilReferenceValue(uint32_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::setStencilReferenceValue");
+void RenderCommandEncoder::setStencilReferenceValue(uint32_t value) {
+   _stencilReference[0] = _stencilReference[1] = value;
 }
 
-void RenderCommandEncoder::setStencilReferenceValue(uint32_t, uint32_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::setStencilReferenceValue");
+void RenderCommandEncoder::setStencilReferenceValue(uint32_t front, uint32_t back) {
+   _stencilReference[0] = front;
+   _stencilReference[1] = back;
 }
 
 /* the end of tile stores whatever the action (my choice: always defined
@@ -695,6 +723,28 @@ void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method) {
    d.front_ccw = _winding == Indium::Winding::CounterClockwise;
    d.wireframe = _fill == Indium::TriangleFillMode::Lines;
    std::memcpy(d.blend_constant, _blendColor, sizeof(d.blend_constant));
+   /* the stencil test: on when the state has a face's descriptor; a face
+    * without one is MTLStencilDescriptor's default (Always, Keep), as
+    * Metal leaves it */
+   if (_depthStencil && (_depthStencil->descriptor().frontFaceStencil ||
+                         _depthStencil->descriptor().backFaceStencil)) {
+      const auto &ds = _depthStencil->descriptor();
+      const Indium::StencilDescriptor none {};
+      const Indium::StencilDescriptor *faces[2] = {
+         ds.frontFaceStencil ? &*ds.frontFaceStencil : &none,
+         ds.backFaceStencil ? &*ds.backFaceStencil : &none};
+      struct agx_metal_stencil_face *out[2] = {&d.stencil.front, &d.stencil.back};
+      for (int i = 0; i < 2; i++) {
+         out[i]->compare = unsigned(faces[i]->stencilCompareFunction);
+         out[i]->stencil_fail = unsigned(faces[i]->stencilFailureOperation);
+         out[i]->depth_fail = unsigned(faces[i]->depthFailureOperation);
+         out[i]->depth_pass = unsigned(faces[i]->depthStencilPassOperation);
+         out[i]->read_mask = uint8_t(faces[i]->readMask);
+         out[i]->write_mask = uint8_t(faces[i]->writeMask);
+         out[i]->reference = uint8_t(_stencilReference[i]);
+      }
+      d.stencil.enable = true;
+   }
    if (_depthStencil) {
       const auto &ds = _depthStencil->descriptor();
       /* Metal's depth test is always on with a depth attachment; Always and
