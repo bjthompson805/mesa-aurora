@@ -14,6 +14,22 @@
 #include "nir.h"
 #include "nir_builder.h"
 
+/* Mesa 26.3 replaced the builder's exact flag with fp_math_ctrl; exact is
+ * its nir_fp_exact bits (no contraction, reassociation or transforms). Sets
+ * or clears them and returns the old value to restore (our port).
+ */
+static inline uint32_t
+air_b_set_exact(nir_builder *b, bool exact)
+{
+   const uint32_t was = b->fp_math_ctrl;
+
+   if (exact)
+      b->fp_math_ctrl |= nir_fp_exact;
+   else
+      b->fp_math_ctrl &= ~nir_fp_exact;
+   return was;
+}
+
 /* Where a pointer points. AIR's address spaces say which kind of memory;
  * which buffer, and the byte offset into it, the translator tracks itself
  * (components/metal/docs/air.md section 3): no pointer in the corpus is ever stored to

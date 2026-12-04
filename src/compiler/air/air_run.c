@@ -2043,7 +2043,7 @@ main(int argc, char **argv)
       return dispatch_kernel(screen, &info, fs, name, how);
    if (info.stage != MESA_SHADER_FRAGMENT) {
       fprintf(stderr, "air_run: %s is a %s shader; only fragment shaders are drawn here\n",
-              name, gl_shader_stage_name(info.stage));
+              name, mesa_shader_stage_name(info.stage));
       return 1;
    }
    /* The render target's format follows the shader's own output type. A Metal

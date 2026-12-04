@@ -98,16 +98,16 @@ def_const(nir_def *def, nir_const_value out[NIR_MAX_VEC_COMPONENTS],
    if (!def || depth == 0 || def->num_components > NIR_MAX_VEC_COMPONENTS)
       return false;
 
-   if (def->parent_instr->type == nir_instr_type_load_const) {
-      nir_load_const_instr *lc = nir_instr_as_load_const(def->parent_instr);
+   if (nir_def_instr(def)->type == nir_instr_type_load_const) {
+      nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
       for (unsigned i = 0; i < def->num_components; i++)
          out[i] = lc->value[i];
       return true;
    }
-   if (def->parent_instr->type != nir_instr_type_alu)
+   if (nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
 
-   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
    const nir_op_info *info = &nir_op_infos[alu->op];
    nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
    nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
@@ -135,9 +135,12 @@ def_const(nir_def *def, nir_const_value out[NIR_MAX_VEC_COMPONENTS],
       bit_size = 32;
 
    memset(out, 0, sizeof(nir_const_value) * NIR_MAX_VEC_COMPONENTS);
-   nir_eval_const_opcode(alu->op, out, def->num_components, bit_size, srcs,
-                         float_controls);
-   return true;
+   /* Mesa 26.3: the evaluation reports poison components; a poison result
+    * is not a constant this fold may rely on (our port) */
+   nir_component_mask_t poison = 0;
+   nir_eval_const_opcode(alu->op, out, &poison, def->num_components,
+                         bit_size, srcs, float_controls);
+   return poison == 0;
 }
 
 /* A one-component condition that is decided already. 16 is the recursion
@@ -1336,7 +1339,7 @@ named_md(const struct air_module *m, const char *name)
 /* -- stage -------------------------------------------------------------- */
 
 struct stage_md {
-   gl_shader_stage stage;
+   mesa_shader_stage stage;
    const char *md_name;
 };
 
@@ -3005,7 +3008,10 @@ translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned
       if (f->bits == 32) {
          comp[i] = word;
       } else if (f->kind == 'h') {
-         comp[i] = nir_unpack_half_2x16_split_x(&c->b, nir_ushr_imm(&c->b, word, shift));
+         /* Mesa 26.3 has no unpack_half_2x16_split_x: the x of unpack_half_2x16
+          * is the same low 16 bits (our port) */
+         comp[i] = nir_channel(&c->b, nir_unpack_half_2x16(&c->b,
+                                  nir_ushr_imm(&c->b, word, shift)), 0);
       } else if (f->kind == 's' || f->kind == 'S') {
          comp[i] = nir_ibitfield_extract(&c->b, word, nir_imm_int(&c->b, shift),
                                          nir_imm_int(&c->b, f->bits));
@@ -3344,7 +3350,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return true;
       }
       return air_error(c, "interface: air.position as an input of a %s shader",
-                       gl_shader_stage_name(c->nir->info.stage));
+                       mesa_shader_stage_name(c->nir->info.stage));
    }
 
    /* Metal's `[[color(n)]]` argument to a fragment function: the value render target n
@@ -3384,7 +3390,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (rt_in >= 0) {
       if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
          return air_error(c, "interface: air.render_target as an input of a %s shader",
-                          gl_shader_stage_name(c->nir->info.stage));
+                          mesa_shader_stage_name(c->nir->info.stage));
       /* An argument nothing reads must not turn the shader into a framebuffer-fetch
        * shader: info.fs.uses_fbfetch_output alone makes a6xx flush the pipeline per
        * overlapping primitive (fd6_emit.cc, build_prim_mode), and an unused argument
@@ -3922,9 +3928,16 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
     * instruction. Without the flags the arithmetic must not be reassociated,
     * so the builder is told to keep it exact.
     */
-   bool was_exact = c->b.exact;
-   if (is_float)
-      c->b.exact = !(in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC));
+   /* Mesa 26.3: the builder's exact flag is now the nir_fp_exact bits of
+    * fp_math_ctrl (no contraction, reassociation or transforms); the
+    * preserve-sz/inf/nan bits are left as they are (our port) */
+   const uint32_t was_ctrl = c->b.fp_math_ctrl;
+   if (is_float) {
+      if (in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC))
+         c->b.fp_math_ctrl &= ~nir_fp_exact;
+      else
+         c->b.fp_math_ctrl |= nir_fp_exact;
+   }
 
    switch (in->sub) {
    case AIR_BINOP_ADD: res = is_float ? nir_fadd(&c->b, x, y) : nir_iadd(&c->b, x, y); break;
@@ -3941,10 +3954,10 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    case AIR_BINOP_OR: res = nir_ior(&c->b, x, y); break;
    case AIR_BINOP_XOR: res = nir_ixor(&c->b, x, y); break;
    default:
-      c->b.exact = was_exact;
+      c->b.fp_math_ctrl = was_ctrl;
       return air_error(c, "instruction: binary operator %u", in->sub);
    }
-   c->b.exact = was_exact;
+   c->b.fp_math_ctrl = was_ctrl;
    air_set(c, &in->base, air_val_ssa(c, res));
    return true;
 }
@@ -4124,7 +4137,7 @@ runtime_word(struct air_ctx *c, unsigned word)
       return NULL;
    }
    nir_def *blk = nir_imm_int(&c->b, 0);
-   c->rt_block_uses[c->num_rt_block_uses++] = nir_instr_as_load_const(blk->parent_instr);
+   c->rt_block_uses[c->num_rt_block_uses++] = nir_instr_as_load_const(nir_def_instr(blk));
    return nir_load_ubo(&c->b, 1, 32, blk, nir_imm_int(&c->b, 4 * word), .align_mul = 4,
                        .align_offset = 0, .range_base = 4 * word, .range = 4);
 }
@@ -4206,7 +4219,8 @@ translate_pointer_null_cmp(struct air_ctx *c, const struct air_inst *in, bool *d
       return true;
    nir_def *is_null;
    if (buf->ptr.class == AIR_PTR_SSBO)
-      is_null = nir_ieq_imm(&c->b, nir_get_ssbo_size(&c->b, nir_imm_int(&c->b, buf->ptr.binding)), 0);
+      is_null = nir_ieq_imm(&c->b, nir_get_ssbo_size(&c->b, 32,
+                                                     nir_imm_int(&c->b, buf->ptr.binding)), 0);
    else
       is_null = nir_imm_false(&c->b);
    air_set(c, &in->base, air_val_ssa(c, in->sub == AIR_ICMP_EQ ? is_null : nir_inot(&c->b, is_null)));
@@ -5058,7 +5072,7 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    struct hash_entry *e = _mesa_hash_table_search(c->blocks, b);
    if (e)
       return e->data;
-   nir_block *n = nir_block_create(c->nir);
+   nir_block *n = nir_block_create(c->b.impl);
    exec_list_push_tail(&c->b.impl->body, &n->cf_node.node);
    n->cf_node.parent = &c->b.impl->cf_node;
    _mesa_hash_table_insert(c->blocks, b, n);
@@ -5127,7 +5141,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
           * material with it. Zero is the one position that draws nothing: w = 0
           * is outside every clip volume. */
          if ((!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA ||
-              v->elems[i]->def->parent_instr->type == nir_instr_type_undef) &&
+              nir_def_instr(v->elems[i]->def)->type == nir_instr_type_undef) &&
              c->nir->info.stage == MESA_SHADER_VERTEX &&
              c->outputs[i].var->data.location == VARYING_SLOT_POS) {
             nir_store_var(&c->b, c->outputs[i].var, nir_imm_zero(&c->b, 4, 32), 0xf);
@@ -7393,7 +7407,7 @@ translate_body(struct air_ctx *c)
             bool last = k + 1 == n;
             nir_block *next = deflt;
             if (!last) {
-               next = nir_block_create(c->nir);
+               next = nir_block_create(c->b.impl);
                exec_list_push_tail(&c->b.impl->body, &next->cf_node.node);
                next->cf_node.parent = &c->b.impl->cf_node;
             }
@@ -8460,7 +8474,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    if (patch_node)
       stage = MESA_SHADER_TESS_EVAL;
 
-   c.nir = nir_shader_create(mem_ctx, stage, nir_options, NULL);
+   c.nir = nir_shader_create(mem_ctx, stage, nir_options);
    if (patch_node) {
       const char *kind = md_key_str(patch_node, "air.patch");
       uint64_t cps = 3;
@@ -8567,7 +8581,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
             if (!c.tg_params_plus1[i])
                continue;
             if (!c.tg_bases_block)
-               c.tg_bases_block = nir_instr_as_load_const(nir_imm_int(&c.b, 0)->parent_instr);
+               c.tg_bases_block = nir_instr_as_load_const(nir_def_instr(nir_imm_int(&c.b, 0)));
             c.params[c.tg_params_plus1[i] - 1]->ptr.offset =
                nir_load_ubo(&c.b, 1, 32, &c.tg_bases_block->def, nir_imm_int(&c.b, 4 * (i - 1)),
                             .align_mul = 4, .align_offset = 0, .range_base = 4 * (i - 1),

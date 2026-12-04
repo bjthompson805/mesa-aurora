@@ -65,6 +65,8 @@ subdir('nir')
 
 subdir('spirv')
 
+subdir('air')
+
 if with_clc
   subdir('clc')
 endif
