@@ -32,6 +32,7 @@ extern "C" {
 
 struct agx_device;
 struct agx_metal_shader;
+struct agx_metal_compute_resources;
 struct ail_layout;
 
 /* GPU memory for the render code. KIND says where it must live: the USC
@@ -66,6 +67,14 @@ void agx_metal_render_context_destroy(struct agx_metal_render_context *ctx);
 
 #define AGX_METAL_MAX_VERTEX_ATTRIBS 31
 #define AGX_METAL_MAX_VERTEX_BUFFERS 31
+
+/* an MTLVertexFormat's pipe format, PIPE_FORMAT_NONE when not handled */
+enum pipe_format agx_metal_vertex_format(unsigned mtl_vertex_format);
+
+/* an MTLBlendFactor / MTLBlendOperation as pipe_blendfactor /
+ * pipe_blend_func; false when not handled (the blend colour factors) */
+bool agx_metal_blend_factor(unsigned mtl_factor, unsigned *pipe_factor);
+bool agx_metal_blend_op(unsigned mtl_op, unsigned *pipe_func);
 
 struct agx_metal_vertex_attribute {
    enum pipe_format format; /* PIPE_FORMAT_NONE: not given */
@@ -105,13 +114,14 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
                                   const char **why);
 void agx_metal_render_pipeline_destroy(struct agx_metal_render_pipeline *pipeline);
 
-/* Writes the pipeline's draw words (agx_metal.h AGX_METAL_DRAW_*: no epilog
+/* Writes the pipeline's words into an argument table (CPU mapping) its
+ * draws use for the vertex or the fragment stage: the stage's constant data
+ * address and the draw words (agx_metal.h AGX_METAL_DRAW_*: no epilog
  * discard, the API sample mask, sample positions, the provoking vertex and
  * the UVS index of every varying, which the vertex shader reads when it
- * writes more than one) into an argument table (CPU mapping) the pipeline's
- * draws use, vertex or fragment. */
+ * writes more than one). */
 void agx_metal_render_pipeline_draw_words(const struct agx_metal_render_pipeline *pipeline,
-                                          void *table);
+                                          void *table, bool fragment);
 
 /* --- passes ------------------------------------------------------------- */
 
@@ -144,6 +154,14 @@ struct agx_metal_depth_state {
    unsigned compare;
 };
 
+enum agx_metal_primitive {
+   AGX_METAL_PRIM_POINTS,
+   AGX_METAL_PRIM_LINES,
+   AGX_METAL_PRIM_LINE_STRIP,
+   AGX_METAL_PRIM_TRIANGLES,
+   AGX_METAL_PRIM_TRIANGLE_STRIP,
+};
+
 struct agx_metal_draw {
    const struct agx_metal_render_pipeline *pipeline;
    /* the per-stage argument tables (agx_metal.h), already filled; the
@@ -161,13 +179,7 @@ struct agx_metal_draw {
    bool front_ccw;
    bool wireframe;
    struct agx_metal_depth_state depth;
-   enum agx_metal_primitive {
-      AGX_METAL_PRIM_POINTS,
-      AGX_METAL_PRIM_LINES,
-      AGX_METAL_PRIM_LINE_STRIP,
-      AGX_METAL_PRIM_TRIANGLES,
-      AGX_METAL_PRIM_TRIANGLE_STRIP,
-   } primitive;
+   enum agx_metal_primitive primitive;
    uint32_t vertex_start, vertex_count;
    uint32_t instance_count, base_instance;
    /* indexed draws: index_size 2 or 4 (0: not indexed) */
@@ -203,9 +215,9 @@ struct agx_metal_command {
     * malloc'd; agx_metal_command_fini frees it) */
    uint8_t *payload;
    size_t payload_size;
-   /* compute */
+   /* compute: the stream and its dispatch profiles (agx_metal_dispatch.h) */
    uint64_t cdm_base, cdm_end;
-   const void *compute_resources; /* struct agx_metal_compute_resources */
+   const struct agx_metal_compute_resources *compute_resources;
    unsigned nr_compute_resources;
 };
 

@@ -112,9 +112,17 @@ CommandBuffer::~CommandBuffer() {
       agx_metal_syncobj_destroy(_device->agx(), _syncobj);
 }
 
-std::shared_ptr<Indium::RenderCommandEncoder> CommandBuffer::renderCommandEncoder(const Indium::RenderPassDescriptor &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("CommandBuffer::renderCommandEncoder");
-   return nullptr;
+std::shared_ptr<Indium::RenderCommandEncoder> CommandBuffer::renderCommandEncoder(const Indium::RenderPassDescriptor &descriptor) {
+   if (_committed) {
+      log("renderCommandEncoder: the command buffer is committed");
+      return nullptr;
+   }
+   endActiveEncoder();
+   auto encoder = std::make_shared<RenderCommandEncoder>(_device, shared_from_this(), descriptor);
+   if (!encoder->init())
+      return nullptr;
+   _active = encoder.get();
+   return encoder;
 }
 
 std::shared_ptr<Indium::ParallelRenderCommandEncoder> CommandBuffer::parallelRenderCommandEncoder(const Indium::RenderPassDescriptor &) {
@@ -224,7 +232,7 @@ void CommandBuffer::endActiveEncoder() {
    }
 }
 
-void CommandBuffer::encoderEnded(ComputeCommandEncoder *encoder, std::unique_ptr<EncodedStream> stream) {
+void CommandBuffer::encoderEnded(ActiveEncoder *encoder, std::unique_ptr<EncodedStream> stream) {
    if (_active == encoder)
       _active = nullptr;
    if (_committed) {
@@ -258,17 +266,26 @@ bool CommandBuffer::markEnqueued() {
 }
 
 void CommandBuffer::submit() {
-   std::vector<struct agx_metal_cdm_stream> streams;
+   /* the encoders' work in encoding order, compute streams and render
+    * passes, each after the earlier ones (agx_metal_submit_commands) */
+   std::vector<struct agx_metal_command> commands;
    for (const auto &s : _streams) {
-      streams.push_back(agx_metal_cdm_stream {
-         s->base_va, s->end_va, s->resources.data(), unsigned(s->resources.size()),
-      });
+      if (s->render) {
+         commands.push_back(s->command);
+      } else {
+         struct agx_metal_command c {};
+         c.cdm_base = s->base_va;
+         c.cdm_end = s->end_va;
+         c.compute_resources = s->resources.data();
+         c.nr_compute_resources = unsigned(s->resources.size());
+         commands.push_back(c);
+      }
    }
-   if (!streams.empty()) {
+   if (!commands.empty()) {
       int err = agx_metal_syncobj_create(_device->agx(), &_syncobj);
       if (!err)
-         err = agx_metal_submit(_device->agx(), _queue->queueId(), streams.data(),
-                                unsigned(streams.size()), _syncobj);
+         err = -agx_metal_submit_commands(_device->agx(), _queue->queueId(), commands.data(),
+                                          unsigned(commands.size()), _syncobj);
       if (err) {
          /* Indium has no error status: say so, and complete the command
           * buffer without its work so nothing waits forever */

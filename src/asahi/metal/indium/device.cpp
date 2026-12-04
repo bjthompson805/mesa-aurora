@@ -64,6 +64,7 @@ Device::Device(struct agx_device *dev) : _dev(dev) {
 }
 
 Device::~Device() {
+   agx_metal_render_context_destroy(_render);
    _textureHeap.finish(_dev);
    _samplerHeap.finish(_dev);
    agx_metal_device_close(_dev);
@@ -194,9 +195,19 @@ std::shared_ptr<Indium::CommandQueue> Device::newCommandQueue() {
    return std::make_shared<CommandQueue>(shared_from_this(), id);
 }
 
-std::shared_ptr<Indium::RenderPipelineState> Device::newRenderPipelineState(const Indium::RenderPipelineDescriptor &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::newRenderPipelineState");
-   return nullptr;
+std::shared_ptr<Indium::RenderPipelineState> Device::newRenderPipelineState(const Indium::RenderPipelineDescriptor &descriptor) {
+   return createRenderPipeline(shared_from_this(), descriptor); /* render.cpp */
+}
+
+struct agx_metal_render_context *Device::renderContext() {
+   std::lock_guard<std::mutex> lock(_renderMutex);
+   if (!_render) {
+      const char *why = nullptr;
+      _render = agx_metal_render_context_create(_dev, &why);
+      if (!_render)
+         log("render context: %s", why);
+   }
+   return _render;
 }
 
 std::shared_ptr<Indium::ComputePipelineState> Device::newComputePipelineState(const Indium::ComputePipelineDescriptor &descriptor, Indium::PipelineOption options, std::shared_ptr<Indium::ComputePipelineReflection> reflection) {
@@ -346,9 +357,13 @@ std::shared_ptr<Indium::Texture> Device::newTextureWithDMABuf(const Indium::Text
    return nullptr;
 }
 
-std::shared_ptr<Indium::DepthStencilState> Device::newDepthStencilState(const Indium::DepthStencilDescriptor &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::newDepthStencilState");
-   return nullptr;
+std::shared_ptr<Indium::DepthStencilState> Device::newDepthStencilState(const Indium::DepthStencilDescriptor &descriptor) {
+   /* stencil is not handled yet (agx_metal_render.h v1): refused */
+   if (descriptor.frontFaceStencil || descriptor.backFaceStencil) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newDepthStencilState with stencil");
+      return nullptr;
+   }
+   return std::make_shared<DepthStencilState>(shared_from_this(), descriptor);
 }
 
 std::shared_ptr<Indium::Event> Device::newEvent() {

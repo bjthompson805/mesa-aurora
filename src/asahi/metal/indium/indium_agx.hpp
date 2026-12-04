@@ -31,6 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../agx_metal_render.h"
 #include "../agx_metal_runtime.h"
 #include "../agx_metal_texture.h"
 
@@ -128,6 +129,9 @@ namespace IndiumAgx {
        * (hk_sampler_heap_add / hk_sampler_heap_remove) */
       bool acquireSampler(const void *descriptor, uint32_t *index);
       void releaseSampler(uint32_t index);
+      /* the render context (agx_metal_render.h), made on first use; null
+       * (logged) when it cannot be */
+      struct agx_metal_render_context *renderContext();
 
       std::string name() const override;
       uint32_t vendorID() const override;
@@ -205,6 +209,9 @@ namespace IndiumAgx {
       };
       std::mutex _samplersMutex;
       std::unordered_map<uint64_t, SharedSampler> _samplers;
+
+      std::mutex _renderMutex;
+      struct agx_metal_render_context *_render = nullptr;
    };
 
    class Texture : public Indium::Texture, public std::enable_shared_from_this<Texture> {
@@ -245,6 +252,9 @@ namespace IndiumAgx {
       Indium::StorageMode storageMode() const { return _storageMode; }
       /* the argument table's record (agx_metal_texture_record) */
       const uint8_t *record() const { return _record; }
+      /* for rendering into it: its layout and memory */
+      const struct agx_metal_image *image() const { return _image; }
+      uint64_t va() const { return _memory->va(); }
 
    private:
       /* the rows of REGION at LEVEL and SLICE, checked; throws */
@@ -392,14 +402,29 @@ namespace IndiumAgx {
       std::string _name;
    };
 
-   /* One encoder's work, ready to submit: its CDM stream and what the GPU
-    * reads while it runs. */
+   /* One encoder's work, ready to submit: a compute encoder's CDM stream, or
+    * a render encoder's pass (its render command), and what the GPU reads
+    * while it runs. */
    struct EncodedStream {
       std::unique_ptr<GpuMemory> cdm, tables, programs;
       uint64_t base_va = 0, end_va = 0;
       std::vector<struct agx_metal_compute_resources> resources;
+      /* a render pass: the command (agx_metal_pass_end) and the memory its
+       * state lives in */
+      bool render = false;
+      struct agx_metal_command command {};
+      std::vector<std::unique_ptr<GpuMemory>> memory;
       /* buffers, pipelines and setBytes memory the dispatches use */
       std::vector<std::shared_ptr<void>> retained;
+      ~EncodedStream() { agx_metal_command_fini(&command); }
+   };
+
+   /* an encoder a command buffer can end when the next one starts or it
+    * commits */
+   class ActiveEncoder {
+   public:
+      virtual ~ActiveEncoder() = default;
+      virtual void finish() = 0;
    };
 
    class CommandQueue : public Indium::CommandQueue, public std::enable_shared_from_this<CommandQueue> {
@@ -460,7 +485,7 @@ namespace IndiumAgx {
       void waitUntilScheduled() override;
 
       /* from the encoders */
-      void encoderEnded(ComputeCommandEncoder *encoder, std::unique_ptr<EncodedStream> stream);
+      void encoderEnded(ActiveEncoder *encoder, std::unique_ptr<EncodedStream> stream);
       /* setBytes memory: SIZE bytes at 64, alive until completion */
       bool upload(const void *data, size_t size, uint64_t *va);
 
@@ -478,7 +503,7 @@ namespace IndiumAgx {
       std::shared_ptr<CommandQueue> _queue;
 
       /* encoding (the application's thread) */
-      ComputeCommandEncoder *_active = nullptr;
+      ActiveEncoder *_active = nullptr;
       std::vector<std::unique_ptr<EncodedStream>> _streams;
       std::vector<std::unique_ptr<GpuMemory>> _uploads;
       size_t _uploadUsed = 0;
@@ -496,7 +521,7 @@ namespace IndiumAgx {
       std::vector<Handler> _completedHandlers;
    };
 
-   class ComputeCommandEncoder : public Indium::ComputeCommandEncoder {
+   class ComputeCommandEncoder : public Indium::ComputeCommandEncoder, public ActiveEncoder {
    public:
       ComputeCommandEncoder(std::shared_ptr<Device> device, std::shared_ptr<CommandBuffer> commandBuffer,
                             Indium::DispatchType dispatchType);
@@ -532,7 +557,7 @@ namespace IndiumAgx {
       void waitForFence(const std::shared_ptr<Indium::Fence> &fence) override;
 
       /* the command buffer ends an encoder left active */
-      void finish();
+      void finish() override;
 
    private:
       struct Dispatch {
@@ -566,5 +591,158 @@ namespace IndiumAgx {
       std::vector<std::shared_ptr<SamplerState>> _samplers;
       std::vector<Dispatch> _dispatches;
       std::vector<std::shared_ptr<void>> _retained;
+   };
+
+   /* -- rendering (render.cpp) ------------------------------------------- */
+
+   std::shared_ptr<Indium::RenderPipelineState>
+   createRenderPipeline(std::shared_ptr<Device> device, const Indium::RenderPipelineDescriptor &descriptor);
+
+   class RenderPipelineState : public Indium::RenderPipelineState {
+   public:
+      RenderPipelineState(std::shared_ptr<Device> device, std::shared_ptr<CompiledShader> vs,
+                          std::shared_ptr<CompiledShader> fs,
+                          struct agx_metal_render_pipeline *pipeline);
+      ~RenderPipelineState() override;
+
+      std::shared_ptr<Indium::Device> device() override;
+      const struct agx_metal_render_pipeline *agx() const { return _pipeline; }
+
+   private:
+      std::shared_ptr<Device> _device;
+      std::shared_ptr<CompiledShader> _vs, _fs;
+      struct agx_metal_render_pipeline *_pipeline;
+   };
+
+   class DepthStencilState : public Indium::DepthStencilState {
+   public:
+      DepthStencilState(std::shared_ptr<Device> device, const Indium::DepthStencilDescriptor &descriptor);
+      std::shared_ptr<Indium::Device> device() override;
+      const Indium::DepthStencilDescriptor &descriptor() const { return _descriptor; }
+
+   private:
+      std::shared_ptr<Device> _device;
+      Indium::DepthStencilDescriptor _descriptor;
+   };
+
+   class RenderCommandEncoder : public Indium::RenderCommandEncoder, public ActiveEncoder {
+   public:
+      RenderCommandEncoder(std::shared_ptr<Device> device, std::shared_ptr<CommandBuffer> commandBuffer,
+                           const Indium::RenderPassDescriptor &descriptor);
+      ~RenderCommandEncoder() override;
+      /* the pass's attachments; false (logged) when they are not handled */
+      bool init();
+
+      void endEncoding() override;
+      void finish() override;
+
+      void sampleCounters(const std::shared_ptr<Indium::CounterSampleBuffer> &sampleBuffer, size_t sampleIndex, bool barrier) override;
+      void setRenderPipelineState(const std::shared_ptr<Indium::RenderPipelineState> &renderPipelineState) override;
+      void setFrontFacingWinding(Indium::Winding frontFaceWinding) override;
+      void setCullMode(Indium::CullMode cullMode) override;
+      void setDepthBias(float depthBias, float slopeScale, float clamp) override;
+      void setDepthClipMode(Indium::DepthClipMode depthClipMode) override;
+      void setViewport(const Indium::Viewport &viewport) override;
+      void setViewports(const Indium::Viewport *viewports, size_t count) override;
+      void setViewports(const std::vector<Indium::Viewport> &viewports) override;
+      void setScissorRect(const Indium::ScissorRect &scissorRect) override;
+      void setScissorRects(const Indium::ScissorRect *scissorRects, size_t count) override;
+      void setScissorRects(const std::vector<Indium::ScissorRect> &scissorRects) override;
+      void setBlendColor(float red, float green, float blue, float alpha) override;
+      void setDepthStencilState(const std::shared_ptr<Indium::DepthStencilState> &state) override;
+      void setTriangleFillMode(Indium::TriangleFillMode triangleFillMode) override;
+      void setStencilReferenceValue(uint32_t value) override;
+      void setStencilReferenceValue(uint32_t front, uint32_t back) override;
+      void setColorStoreAction(Indium::StoreAction storeAction, size_t colorAttachmentIndex) override;
+      void setColorStoreActionOptions(Indium::StoreActionOptions options, size_t colorAttachmentIndex) override;
+      void setDepthStoreAction(Indium::StoreAction storeAction) override;
+      void setDepthStoreActionOptions(Indium::StoreActionOptions options) override;
+      void setStencilStoreAction(Indium::StoreAction storeAction) override;
+      void setStencilStoreActionOptions(Indium::StoreActionOptions options) override;
+      void setVisibilityResultMode(Indium::VisibilityResultMode mode, size_t offset) override;
+      void drawPrimitives(Indium::PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) override;
+      void drawPrimitives(Indium::PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount) override;
+      void drawPrimitives(Indium::PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount) override;
+      void drawIndexedPrimitives(Indium::PrimitiveType primitiveType, size_t indexCount, Indium::IndexType indexType, const std::shared_ptr<Indium::Buffer> &indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) override;
+      void drawIndexedPrimitives(Indium::PrimitiveType primitiveType, size_t indexCount, Indium::IndexType indexType, const std::shared_ptr<Indium::Buffer> &indexBuffer, size_t indexBufferOffset, size_t instanceCount) override;
+      void drawIndexedPrimitives(Indium::PrimitiveType primitiveType, size_t indexCount, Indium::IndexType indexType, const std::shared_ptr<Indium::Buffer> &indexBuffer, size_t indexBufferOffset) override;
+      void drawPrimitives(Indium::PrimitiveType primitiveType, const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t indirectBufferOffset) override;
+      void drawIndexedPrimitives(Indium::PrimitiveType primitiveType, Indium::IndexType indexType, const std::shared_ptr<Indium::Buffer> &indexBuffer, size_t indexBufferOffset, const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t indirectBufferOffset) override;
+      void setVertexBytes(const void *bytes, size_t length, size_t index) override;
+      void setVertexBuffer(const std::shared_ptr<Indium::Buffer> &buffer, size_t offset, size_t index) override;
+      void setVertexBuffers(const std::vector<std::shared_ptr<Indium::Buffer>> &buffers, const std::vector<size_t> &offsets, Indium::Range<size_t> range) override;
+      void setVertexBufferOffset(size_t offset, size_t index) override;
+      void setVertexSamplerState(const std::shared_ptr<Indium::SamplerState> &state, size_t index) override;
+      void setVertexSamplerState(const std::shared_ptr<Indium::SamplerState> &state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+      void setVertexSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &states, Indium::Range<size_t> range) override;
+      void setVertexSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &states, const std::vector<float> &lodMinClamps, const std::vector<float> &lodMaxClamps, Indium::Range<size_t> range) override;
+      void setVertexTexture(const std::shared_ptr<Indium::Texture> &texture, size_t index) override;
+      void setVertexTextures(const std::vector<std::shared_ptr<Indium::Texture>> &textures, Indium::Range<size_t> range) override;
+      void setFragmentBytes(const void *bytes, size_t length, size_t index) override;
+      void setFragmentBuffer(const std::shared_ptr<Indium::Buffer> &buffer, size_t offset, size_t index) override;
+      void setFragmentBuffers(const std::vector<std::shared_ptr<Indium::Buffer>> &buffers, const std::vector<size_t> &offsets, Indium::Range<size_t> range) override;
+      void setFragmentBufferOffset(size_t offset, size_t index) override;
+      void setFragmentSamplerState(const std::shared_ptr<Indium::SamplerState> &state, size_t index) override;
+      void setFragmentSamplerState(const std::shared_ptr<Indium::SamplerState> &state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+      void setFragmentSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &states, Indium::Range<size_t> range) override;
+      void setFragmentSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &states, const std::vector<float> &lodMinClamps, const std::vector<float> &lodMaxClamps, Indium::Range<size_t> range) override;
+      void setFragmentTexture(const std::shared_ptr<Indium::Texture> &texture, size_t index) override;
+      void setFragmentTextures(std::vector<std::shared_ptr<Indium::Texture>> &textures, Indium::Range<size_t> range) override;
+      void useResource(std::shared_ptr<Indium::Resource> resource, Indium::ResourceUsage usage, Indium::RenderStages stages) override;
+      void useResources(const std::vector<std::shared_ptr<Indium::Resource>> &resources, Indium::ResourceUsage usage, Indium::RenderStages stages) override;
+      void useResource(std::shared_ptr<Indium::Resource> resource, Indium::ResourceUsage usage) override;
+      void useResources(const std::vector<std::shared_ptr<Indium::Resource>> &resources, Indium::ResourceUsage usage) override;
+      void useHeap(const std::shared_ptr<Indium::Heap> &heap) override;
+      void useHeap(const std::shared_ptr<Indium::Heap> &heap, Indium::RenderStages stages) override;
+      void useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &heaps) override;
+      void useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &heaps, Indium::RenderStages stages) override;
+      void memoryBarrier(Indium::BarrierScope scope, Indium::RenderStages after, Indium::RenderStages before) override;
+      void updateFence(const std::shared_ptr<Indium::Fence> &fence, Indium::RenderStages after) override;
+      void waitForFence(const std::shared_ptr<Indium::Fence> &fence, Indium::RenderStages before) override;
+
+      /* the pass's memory (agx_metal_allocator): grows by blocks */
+      uint64_t alloc(enum agx_metal_mem_kind kind, size_t size, unsigned align, void **cpu);
+
+   private:
+      /* one stage's bindings: the argument table's slots as the next draw
+       * sees them, and the objects they name */
+      struct Stage {
+         std::vector<uint8_t> table;
+         std::vector<std::shared_ptr<Buffer>> buffers;
+         std::vector<size_t> offsets;
+         std::vector<std::shared_ptr<Texture>> textures;
+         std::vector<std::shared_ptr<SamplerState>> samplers;
+      };
+      void bindBuffer(Stage &stage, const std::shared_ptr<Indium::Buffer> &buffer, size_t offset, size_t index);
+      void bindBytes(Stage &stage, const void *bytes, size_t length, size_t index);
+      void bindTexture(Stage &stage, const std::shared_ptr<Indium::Texture> &texture, size_t index);
+      void bindSampler(Stage &stage, const std::shared_ptr<Indium::SamplerState> &state, size_t index);
+      void draw(struct agx_metal_draw &d, const char *method);
+
+      std::shared_ptr<Device> _device;
+      std::shared_ptr<CommandBuffer> _commandBuffer;
+      Indium::RenderPassDescriptor _descriptor;
+      bool _ended = false;
+      bool _failed = false;
+
+      struct Block {
+         std::unique_ptr<GpuMemory> memory;
+         size_t used = 0;
+      };
+      std::vector<Block> _blocks[3];
+      std::vector<std::unique_ptr<GpuMemory>> _allMemory;
+      struct agx_metal_allocator _allocator {};
+      struct agx_metal_pass *_pass = nullptr;
+      std::vector<std::shared_ptr<void>> _retained;
+
+      std::shared_ptr<RenderPipelineState> _pipeline;
+      Stage _vertex, _fragment;
+      Indium::Viewport _viewport {};
+      Indium::ScissorRect _scissor {};
+      bool _scissorSet = false;
+      Indium::CullMode _cull = Indium::CullMode::None;
+      Indium::Winding _winding = Indium::Winding::Clockwise;
+      Indium::TriangleFillMode _fill = Indium::TriangleFillMode::Fill;
+      std::shared_ptr<DepthStencilState> _depthStencil;
    };
 };

@@ -216,16 +216,17 @@ main(int argc, char **argv)
    memcpy(cpu, vertices, sizeof(vertices));
    const uint64_t ib = arena_alloc(&arenas, AGX_METAL_MEM_DATA, sizeof(indices), 16, &cpu);
    memcpy(cpu, indices, sizeof(indices));
-   /* one argument table per pipeline (the test functions bind nothing),
-    * with the pipeline's draw words */
+   /* one argument table per pipeline, for both stages (the test functions
+    * bind nothing and have no constant data), with the pipeline's draw
+    * words */
    const uint64_t table_colour =
       arena_alloc(&arenas, AGX_METAL_MEM_DATA, AGX_METAL_TABLE_SIZE, 64, &cpu);
    memset(cpu, 0, AGX_METAL_TABLE_SIZE);
-   agx_metal_render_pipeline_draw_words(p_colour, cpu);
+   agx_metal_render_pipeline_draw_words(p_colour, cpu, false);
    const uint64_t table_flat =
       arena_alloc(&arenas, AGX_METAL_MEM_DATA, AGX_METAL_TABLE_SIZE, 64, &cpu);
    memset(cpu, 0, AGX_METAL_TABLE_SIZE);
-   agx_metal_render_pipeline_draw_words(p_flat, cpu);
+   agx_metal_render_pipeline_draw_words(p_flat, cpu, false);
 
    struct agx_metal_draw draw = {
       .vs_table = table_colour,

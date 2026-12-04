@@ -53,6 +53,14 @@ struct agx_metal_image_info {
 };
 
 struct agx_metal_image;
+struct ail_layout;
+
+/* for rendering (agx_metal_render.h): the image's layout and its pipe format
+ * (enum pipe_format) */
+const struct ail_layout *agx_metal_image_layout(const struct agx_metal_image *image);
+unsigned agx_metal_image_pipe_format(const struct agx_metal_image *image);
+/* an MTLPixelFormat's pipe format, PIPE_FORMAT_NONE (0) when not handled */
+unsigned agx_metal_pixel_format_to_pipe(unsigned pixel_format);
 
 /* whether agx_metal_image_create takes the MTLPixelFormat */
 bool agx_metal_pixel_format_handled(unsigned pixel_format);

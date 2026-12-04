@@ -16,6 +16,7 @@
 #include <xf86drm.h>
 
 #include "agx_metal.h"
+#include "agx_metal_dispatch.h"
 #include "agx3_graphics_program.h"
 #include "asahi/layout/layout.h"
 #include "asahi/lib/agx_abi.h"
@@ -130,6 +131,80 @@ agx_metal_render_context_destroy(struct agx_metal_render_context *ctx)
 
 /* --- pipelines ---------------------------------------------------------- */
 
+/* MTLVertexFormat (SDK MTLVertexDescriptor.h) -> the pipe format of the same
+ * memory layout, as vk_format_to_pipe_format maps Vulkan's; the prolog
+ * fetches any of these (agx_nir_lower_vbo) */
+enum pipe_format
+agx_metal_vertex_format(unsigned mtl)
+{
+   static const enum pipe_format formats[] = {
+      [1] = PIPE_FORMAT_R8G8_UINT,           [2] = PIPE_FORMAT_R8G8B8_UINT,
+      [3] = PIPE_FORMAT_R8G8B8A8_UINT,       [4] = PIPE_FORMAT_R8G8_SINT,
+      [5] = PIPE_FORMAT_R8G8B8_SINT,         [6] = PIPE_FORMAT_R8G8B8A8_SINT,
+      [7] = PIPE_FORMAT_R8G8_UNORM,          [8] = PIPE_FORMAT_R8G8B8_UNORM,
+      [9] = PIPE_FORMAT_R8G8B8A8_UNORM,      [10] = PIPE_FORMAT_R8G8_SNORM,
+      [11] = PIPE_FORMAT_R8G8B8_SNORM,       [12] = PIPE_FORMAT_R8G8B8A8_SNORM,
+      [13] = PIPE_FORMAT_R16G16_UINT,        [14] = PIPE_FORMAT_R16G16B16_UINT,
+      [15] = PIPE_FORMAT_R16G16B16A16_UINT,  [16] = PIPE_FORMAT_R16G16_SINT,
+      [17] = PIPE_FORMAT_R16G16B16_SINT,     [18] = PIPE_FORMAT_R16G16B16A16_SINT,
+      [19] = PIPE_FORMAT_R16G16_UNORM,       [20] = PIPE_FORMAT_R16G16B16_UNORM,
+      [21] = PIPE_FORMAT_R16G16B16A16_UNORM, [22] = PIPE_FORMAT_R16G16_SNORM,
+      [23] = PIPE_FORMAT_R16G16B16_SNORM,    [24] = PIPE_FORMAT_R16G16B16A16_SNORM,
+      [25] = PIPE_FORMAT_R16G16_FLOAT,       [26] = PIPE_FORMAT_R16G16B16_FLOAT,
+      [27] = PIPE_FORMAT_R16G16B16A16_FLOAT, [28] = PIPE_FORMAT_R32_FLOAT,
+      [29] = PIPE_FORMAT_R32G32_FLOAT,       [30] = PIPE_FORMAT_R32G32B32_FLOAT,
+      [31] = PIPE_FORMAT_R32G32B32A32_FLOAT, [32] = PIPE_FORMAT_R32_SINT,
+      [33] = PIPE_FORMAT_R32G32_SINT,        [34] = PIPE_FORMAT_R32G32B32_SINT,
+      [35] = PIPE_FORMAT_R32G32B32A32_SINT,  [36] = PIPE_FORMAT_R32_UINT,
+      [37] = PIPE_FORMAT_R32G32_UINT,        [38] = PIPE_FORMAT_R32G32B32_UINT,
+      [39] = PIPE_FORMAT_R32G32B32A32_UINT,  [40] = PIPE_FORMAT_R10G10B10A2_SNORM,
+      [41] = PIPE_FORMAT_R10G10B10A2_UNORM,  [42] = PIPE_FORMAT_B8G8R8A8_UNORM,
+      [45] = PIPE_FORMAT_R8_UINT,            [46] = PIPE_FORMAT_R8_SINT,
+      [47] = PIPE_FORMAT_R8_UNORM,           [48] = PIPE_FORMAT_R8_SNORM,
+      [49] = PIPE_FORMAT_R16_UINT,           [50] = PIPE_FORMAT_R16_SINT,
+      [51] = PIPE_FORMAT_R16_UNORM,          [52] = PIPE_FORMAT_R16_SNORM,
+      [53] = PIPE_FORMAT_R16_FLOAT,
+   };
+   return mtl < ARRAY_SIZE(formats) ? formats[mtl] : PIPE_FORMAT_NONE;
+}
+
+/* MTLBlendFactor (SDK MTLRenderPipeline.h) -> pipe_blendfactor, as
+ * vk_blend_factor_to_pipe maps Vulkan's. The blend colour factors need the
+ * epilog's blend constants (not wired yet): refused. */
+bool
+agx_metal_blend_factor(unsigned mtl, unsigned *out)
+{
+   static const int factors[] = {
+      [0] = PIPE_BLENDFACTOR_ZERO,           [1] = PIPE_BLENDFACTOR_ONE,
+      [2] = PIPE_BLENDFACTOR_SRC_COLOR,      [3] = PIPE_BLENDFACTOR_INV_SRC_COLOR,
+      [4] = PIPE_BLENDFACTOR_SRC_ALPHA,      [5] = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+      [6] = PIPE_BLENDFACTOR_DST_COLOR,      [7] = PIPE_BLENDFACTOR_INV_DST_COLOR,
+      [8] = PIPE_BLENDFACTOR_DST_ALPHA,      [9] = PIPE_BLENDFACTOR_INV_DST_ALPHA,
+      [10] = PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,
+      [11] = -1, [12] = -1, [13] = -1, [14] = -1, /* blend colour / alpha */
+      [15] = PIPE_BLENDFACTOR_SRC1_COLOR,    [16] = PIPE_BLENDFACTOR_INV_SRC1_COLOR,
+      [17] = PIPE_BLENDFACTOR_SRC1_ALPHA,    [18] = PIPE_BLENDFACTOR_INV_SRC1_ALPHA,
+   };
+   if (mtl >= ARRAY_SIZE(factors) || factors[mtl] < 0)
+      return false;
+   *out = factors[mtl];
+   return true;
+}
+
+/* MTLBlendOperation -> pipe_blend_func (vk_blend_op_to_pipe) */
+bool
+agx_metal_blend_op(unsigned mtl, unsigned *out)
+{
+   static const enum pipe_blend_func ops[] = {
+      PIPE_BLEND_ADD, PIPE_BLEND_SUBTRACT, PIPE_BLEND_REVERSE_SUBTRACT,
+      PIPE_BLEND_MIN, PIPE_BLEND_MAX,
+   };
+   if (mtl >= ARRAY_SIZE(ops))
+      return false;
+   *out = ops[mtl];
+   return true;
+}
+
 struct agx_metal_render_pipeline {
    struct agx_metal_render_context *ctx;
    const struct agx_metal_shader *vs, *fs;
@@ -137,6 +212,8 @@ struct agx_metal_render_pipeline {
    /* the main parts' own code, for their promoted constants (hk keeps each
     * shader's binary in the USC window, hk_shader.c:9813-9818) */
    struct agx_bo *vs_code, *fs_code;
+   /* the stages' constant data (agx_metal_shader constant_data), or NULL */
+   struct agx_bo *vs_constants, *fs_constants;
    struct agx_linked_shader linked_vs, linked_fs;
    struct agx_vdm_state_update_program_info vprogram;
    struct agx_tilebuffer_layout tib;
@@ -242,6 +319,21 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
    p->fs_code = upload_code(dev, &fs->part, "metal FS code");
    if (!p->vs_code || !p->fs_code)
       REFUSE("shader code allocation failed");
+   /* the constant data the table's constant slot points at, as a kernel's
+    * (agx_metal_kernel_upload) */
+   void *map;
+   if (vs->constant_data_size) {
+      p->vs_constants = bo_map(dev, vs->constant_data_size, 16, 0, "metal VS constants", &map);
+      if (!p->vs_constants)
+         REFUSE("constant data allocation failed");
+      memcpy(map, vs->constant_data, vs->constant_data_size);
+   }
+   if (fs->constant_data_size) {
+      p->fs_constants = bo_map(dev, fs->constant_data_size, 16, 0, "metal FS constants", &map);
+      if (!p->fs_constants)
+         REFUSE("constant data allocation failed");
+      memcpy(map, fs->constant_data, fs->constant_data_size);
+   }
 
    /* the vertex prolog and the link: hk_vs_link_key_build
     * (hk_cmd_draw.c:10281-10341), hk_get_fast_linked_locked_vs (6903-6935) */
@@ -387,9 +479,13 @@ fail:
 }
 
 void
-agx_metal_render_pipeline_draw_words(const struct agx_metal_render_pipeline *p, void *table)
+agx_metal_render_pipeline_draw_words(const struct agx_metal_render_pipeline *p, void *table,
+                                     bool fragment)
 {
    uint8_t *m = table;
+   const struct agx_bo *constants = fragment ? p->fs_constants : p->vs_constants;
+   const uint64_t constants_va = constants ? constants->va->addr : 0;
+   memcpy(m + AGX_METAL_CONSTANT_DATA_OFFSET, &constants_va, 8);
    /* the draw words hk keeps in its root (hk_cmd_draw.c:11072-11172,
     * 11331-11400): no epilog discard nor read-only early reject
     * (11159-11160); all samples (my choice: Metal's default); one-sample
@@ -416,6 +512,10 @@ agx_metal_render_pipeline_destroy(struct agx_metal_render_pipeline *p)
       agx_bo_unreference(dev, p->vs_code);
    if (p->fs_code)
       agx_bo_unreference(dev, p->fs_code);
+   if (p->vs_constants)
+      agx_bo_unreference(dev, p->vs_constants);
+   if (p->fs_constants)
+      agx_bo_unreference(dev, p->fs_constants);
    if (p->linked_vs.bo)
       agx_bo_unreference(dev, p->linked_vs.bo);
    if (p->linked_fs.bo)
@@ -1541,18 +1641,38 @@ agx_metal_submit_commands(struct agx_device *dev, uint32_t queue_id,
          }
          vdm_before++;
       } else {
-         const struct drm_asahi_compute_program *res = c->compute_resources;
-         if (c->nr_compute_resources &&
-             (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
+         if (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) {
+            /* the stream's dispatch profiles as a set (agx_metal_submit,
+             * hk_cmd_dispatch.c:1630-1640), before the command */
+            const struct agx_metal_compute_resources *res = c->compute_resources;
+            struct util_dynarray records;
+            util_dynarray_init(&records, NULL);
+            for (unsigned r = 0; r < c->nr_compute_resources; r++) {
+               const struct drm_asahi_compute_program p = {
+                  .primary_bytes = res[r].primary_bytes,
+                  .threadgroup_bytes = res[r].threadgroup_bytes,
+                  .threads = res[r].threads,
+               };
+               bool seen = false;
+               util_dynarray_foreach(&records, struct drm_asahi_compute_program, q)
+                  seen |= !memcmp(q, &p, sizeof(p));
+               if (!seen)
+                  util_dynarray_append(&records, p);
+            }
+            if (records.size > UINT16_MAX) { /* hk_queue.c:1983 */
+               util_dynarray_fini(&records);
+               util_dynarray_fini(&payload);
+               return -E2BIG;
+            }
             const struct drm_asahi_cmd_header rh = {
                .cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES,
-               .size = c->nr_compute_resources * sizeof(*res),
+               .size = records.size,
                .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
                .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
             };
             util_dynarray_append(&payload, rh);
-            util_dynarray_append_array(&payload, struct drm_asahi_compute_program, res,
-                                       c->nr_compute_resources);
+            util_dynarray_append_array(&payload, uint8_t, records.data, records.size);
+            util_dynarray_fini(&records);
          }
          struct drm_asahi_cmd_header ch = agx_cmd_header(true, 0, 0);
          ch.vdm_barrier = MIN2(vdm_before, DRM_ASAHI_BARRIER_NONE - 1);

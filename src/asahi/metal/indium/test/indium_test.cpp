@@ -27,8 +27,13 @@
  *   --chain   also: two encoders in one command buffer, mul_add 0..255 ->
  *             mid, then mul_add mid -> out with dispatchThreadgroups(4, 64);
  *             out[i] == (i*3+7)*3+7
+ *   --render TRITEST.metallib  also render passes into 64x64 targets (m1n1-env
+ *             tools/wow/darwin/metal/test/tritest.metal): varyings, a vertex
+ *             buffer with indexed draws and a depth attachment, and a
+ *             sampled texture then a loading pass with blending and
+ *             setVertexBytes; see the test functions
  *
- * usage: indium_test FILE.metallib [--chain]
+ * usage: indium_test FILE.metallib [--chain] [--render TRITEST.metallib]
  */
 
 #include <indium/indium.hpp>
@@ -36,7 +41,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -421,18 +428,288 @@ namespace {
                      17, 3, 2) && ok;
       return ok;
    }
+
+   /* -- rendering (--render tritest.metallib) ------------------------------ */
+
+   std::shared_ptr<Indium::Library> triLibrary;
+   const unsigned S = 64; /* the targets are S x S */
+
+   std::shared_ptr<Indium::RenderPipelineState>
+   renderPipeline(const char *vs, const char *fs, Indium::RenderPipelineDescriptor d) {
+      d.vertexFunction = triLibrary->newFunction(vs);
+      d.fragmentFunction = triLibrary->newFunction(fs);
+      if (!d.vertexFunction || !d.fragmentFunction) {
+         std::printf("%s/%s: no such function\n", vs, fs);
+         return nullptr;
+      }
+      auto state = device->newRenderPipelineState(d);
+      if (!state)
+         std::printf("%s/%s: no render pipeline\n", vs, fs);
+      return state;
+   }
+
+   Indium::RenderPipelineDescriptor colourTarget() {
+      Indium::RenderPipelineDescriptor d {};
+      d.rasterizationEnabled = true;
+      d.rasterSampleCount = 1;
+      Indium::RenderPipelineColorAttachmentDescriptor c {};
+      c.writeMask = Indium::ColorWriteMask::All;
+      c.pixelFormat = Indium::PixelFormat::RGBA8Unorm;
+      c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = Indium::BlendFactor::One;
+      c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = Indium::BlendFactor::Zero;
+      d.colorAttachments.push_back(c);
+      return d;
+   }
+
+   std::shared_ptr<Indium::Texture> target(Indium::PixelFormat format) {
+      auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(format, S, S, false);
+      descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+      return device->newTexture(descriptor);
+   }
+
+   Indium::RenderPassDescriptor pass(const std::shared_ptr<Indium::Texture> &colour, Indium::LoadAction load) {
+      Indium::RenderPassDescriptor d {};
+      Indium::RenderPassColorAttachmentDescriptor c {};
+      c.texture = colour;
+      c.loadAction = load;
+      c.storeAction = Indium::StoreAction::Store;
+      c.clearColor = Indium::ClearColor(0, 0, 0, 1);
+      d.colorAttachments.push_back(c);
+      return d;
+   }
+
+   /* the RGBA8 texels of TEXTURE */
+   std::vector<uint32_t> texels(const std::shared_ptr<Indium::Texture> &texture) {
+      std::vector<uint32_t> out(S * S, 0xdeadbeef);
+      texture->getBytes(Indium::Region::make2D(0, 0, S, S), 0, out.data(), S * 4);
+      return out;
+   }
+
+   uint32_t rgba(unsigned r, unsigned g, unsigned b, unsigned a) { return r | g << 8 | b << 16 | a << 24; }
+
+   /* each texel against WANT(x, y), channels within TOLERANCE; texels on
+    * the diagonal x == y (a triangle edge through the pixel centres) are
+    * left out when SKIP_DIAGONAL */
+   template <typename F>
+   bool checkTexels(const char *what, const std::vector<uint32_t> &got, F want, unsigned tolerance,
+                    bool skipDiagonal) {
+      unsigned bad = 0;
+      for (unsigned y = 0; y < S; y++) {
+         for (unsigned x = 0; x < S; x++) {
+            if (skipDiagonal && x == y)
+               continue;
+            const uint32_t g = got[y * S + x], w = want(x, y);
+            bool off = false;
+            for (unsigned c = 0; c < 32; c += 8)
+               off |= unsigned(std::abs(int((g >> c) & 0xff) - int((w >> c) & 0xff))) > tolerance;
+            if (off && bad++ < 8)
+               std::printf("%s: (%u, %u) = %08x, expected %08x\n", what, x, y, g, w);
+         }
+      }
+      std::printf("%s: (0,63) %08x (63,0) %08x (20,40) %08x\n", what, got[63 * S], got[63], got[40 * S + 20]);
+      std::printf("%s: %s: %u wrong\n", what, bad ? "FAIL" : "PASS", bad);
+      return !bad;
+   }
+
+   /* tri_vs + tri_fs_colour: the triangle (-1,-1) (1,-1) (-1,1) covers the
+    * texels x < y (Metal: NDC y up, window y down); each holds the
+    * interpolated vertex colour, red at (-1,-1), green at (1,-1), blue at
+    * (-1,1); the rest the clear colour (0,0,0,1) */
+   bool testRenderVaryings() {
+      auto state = renderPipeline("tri_vs", "tri_fs_colour", colourTarget());
+      auto colour = target(Indium::PixelFormat::RGBA8Unorm);
+      if (!state || !colour)
+         return false;
+      auto buffer = queue->commandBuffer();
+      auto encoder = buffer->renderCommandEncoder(pass(colour, Indium::LoadAction::Clear));
+      if (!encoder)
+         return false;
+      encoder->setRenderPipelineState(state);
+      encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      encoder->endEncoding();
+      if (!run(buffer, "render_varyings"))
+         return false;
+      return checkTexels("render_varyings", texels(colour), [](unsigned x, unsigned y) {
+         if (x >= y)
+            return rgba(0, 0, 0, 255);
+         const double nx = (x + 0.5) / 32 - 1, ny = 1 - (y + 0.5) / 32;
+         const double g = (nx + 1) / 2, b = (ny + 1) / 2, r = 1 - g - b;
+         return rgba(unsigned(r * 255 + 0.5), unsigned(g * 255 + 0.5), unsigned(b * 255 + 0.5), 255);
+      }, 2, true);
+   }
+
+   /* tri_vs_depth + tri_fs_colour from a vertex buffer (float3 position at
+    * 0, UChar4Normalized colour at 12, stride 16), indexed (UInt16), into a
+    * Depth32Float attachment cleared to 1 with Less and writes: a full
+    * quad at z 0.5 green, then one at z 0.8 red (hidden), then the left
+    * half at z 0.2 blue. Left half blue, right half green; the depth
+    * 0.2 / 0.5 likewise. */
+   bool testRenderDepth() {
+      auto d = colourTarget();
+      d.depthAttachmentPixelFormat = Indium::PixelFormat::Depth32Float;
+      Indium::VertexDescriptor vd;
+      vd.attributes[0] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::Float3, 0, 0 };
+      vd.attributes[1] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::UChar4Normalized, 12, 0 };
+      vd.layouts[0] = Indium::VertexBufferLayoutDescriptor { 16, Indium::VertexStepFunction::PerVertex, 1 };
+      d.vertexDescriptor = vd;
+      auto state = renderPipeline("tri_vs_depth", "tri_fs_colour", d);
+      Indium::DepthStencilDescriptor dsd {};
+      dsd.depthCompareFunction = Indium::CompareFunction::Less;
+      dsd.depthWriteEnabled = true;
+      auto depthState = device->newDepthStencilState(dsd);
+      auto colour = target(Indium::PixelFormat::RGBA8Unorm);
+      auto depth = target(Indium::PixelFormat::Depth32Float);
+      if (!state || !depthState || !colour || !depth) {
+         std::printf("render_depth: setup failed (pipeline %d, depth state %d, colour %d, depth %d)\n",
+                     !!state, !!depthState, !!colour, !!depth);
+         return false;
+      }
+      struct Vertex {
+         float x, y, z;
+         uint32_t rgba;
+      };
+      const auto quad = [](float x0, float x1, float z, uint32_t c) {
+         return std::vector<Vertex> { { x0, -1, z, c }, { x1, -1, z, c }, { x0, 1, z, c }, { x1, 1, z, c } };
+      };
+      std::vector<Vertex> vertices;
+      for (const auto &q : { quad(-1, 1, 0.5f, rgba(0, 255, 0, 255)), quad(-1, 1, 0.8f, rgba(255, 0, 0, 255)),
+                             quad(-1, 0, 0.2f, rgba(0, 0, 255, 255)) })
+         vertices.insert(vertices.end(), q.begin(), q.end());
+      const uint16_t indices[6] = { 0, 1, 2, 2, 1, 3 };
+      auto vb = device->newBuffer(vertices.data(), vertices.size() * sizeof(Vertex), shared);
+      auto ib = device->newBuffer(indices, sizeof(indices), shared);
+      auto rp = pass(colour, Indium::LoadAction::Clear);
+      Indium::RenderPassDepthAttachmentDescriptor da {};
+      da.texture = depth;
+      da.loadAction = Indium::LoadAction::Clear;
+      da.storeAction = Indium::StoreAction::Store;
+      da.clearDepth = 1.0;
+      rp.depthAttachment = da;
+      auto buffer = queue->commandBuffer();
+      auto encoder = buffer->renderCommandEncoder(rp);
+      if (!encoder || !vb || !ib)
+         return false;
+      encoder->setRenderPipelineState(state);
+      encoder->setDepthStencilState(depthState);
+      encoder->setVertexBuffer(vb, 0, 0);
+      for (int q = 0; q < 3; q++)
+         encoder->drawIndexedPrimitives(Indium::PrimitiveType::Triangle, 6, Indium::IndexType::UInt16, ib, 0, 1,
+                                        q * 4, 0);
+      encoder->endEncoding();
+      if (!run(buffer, "render_depth"))
+         return false;
+      bool ok = checkTexels("render_depth", texels(colour), [](unsigned x, unsigned) {
+         return x < S / 2 ? rgba(0, 0, 255, 255) : rgba(0, 255, 0, 255);
+      }, 0, false);
+      std::vector<float> z(S * S, -1);
+      depth->getBytes(Indium::Region::make2D(0, 0, S, S), 0, z.data(), S * 4);
+      unsigned bad = 0;
+      for (unsigned i = 0; i < S * S; i++) {
+         const float want = (i % S) < S / 2 ? 0.2f : 0.5f;
+         if (std::fabs(z[i] - want) > 1e-6f && bad++ < 4)
+            std::printf("render_depth: depth (%u, %u) = %g, expected %g\n", i % S, i / S, z[i], want);
+      }
+      std::printf("render_depth: depth (0,0) %g (63,63) %g: %s\n", z[0], z[S * S - 1], bad ? "FAIL" : "PASS");
+      return ok && !bad;
+   }
+
+   /* two passes on one target in one command buffer: tri_vs + tri_fs_tex
+    * samples a 64x64 RGBA8 texture of (4x, 4y, 128, 255) (nearest) over the
+    * lower-left triangle; then a pass that loads it and draws the other
+    * half, (1,-1) (-1,1) (1,1) from setVertexBytes (float2 + UChar4, stride
+    * 12), with tri_fs_blend (1, 0.5, 0.25, 0.5) blended SourceAlpha /
+    * OneMinusSourceAlpha (alpha One / OneMinusSourceAlpha) over the clear
+    * colour: (128, 64, 32, 255) */
+   bool testRenderTextureLoadBlend() {
+      auto texState = renderPipeline("tri_vs", "tri_fs_tex", colourTarget());
+      auto blendDesc = colourTarget();
+      auto &c = blendDesc.colorAttachments[0];
+      c.blendingEnabled = true;
+      c.sourceRGBBlendFactor = Indium::BlendFactor::SourceAlpha;
+      c.destinationRGBBlendFactor = Indium::BlendFactor::OneMinusSourceAlpha;
+      c.sourceAlphaBlendFactor = Indium::BlendFactor::One;
+      c.destinationAlphaBlendFactor = Indium::BlendFactor::OneMinusSourceAlpha;
+      Indium::VertexDescriptor vd;
+      vd.attributes[0] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::Float2, 0, 0 };
+      vd.attributes[1] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::UChar4Normalized, 8, 0 };
+      vd.layouts[0] = Indium::VertexBufferLayoutDescriptor { 12, Indium::VertexStepFunction::PerVertex, 1 };
+      blendDesc.vertexDescriptor = vd;
+      auto blendState = renderPipeline("tri_vs_vb", "tri_fs_blend", blendDesc);
+      std::vector<uint32_t> source(S * S);
+      for (unsigned y = 0; y < S; y++)
+         for (unsigned x = 0; x < S; x++)
+            source[y * S + x] = rgba(4 * x, 4 * y, 128, 255);
+      auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, S, S, false);
+      auto image = device->newTexture(descriptor);
+      auto sampler = device->newSamplerState(Indium::SamplerDescriptor {});
+      auto colour = target(Indium::PixelFormat::RGBA8Unorm);
+      if (!texState || !blendState || !image || !sampler || !colour)
+         return false;
+      image->replaceRegion(Indium::Region::make2D(0, 0, S, S), 0, source.data(), S * 4);
+
+      struct Vertex {
+         float x, y;
+         uint32_t rgba;
+      };
+      const Vertex upper[3] = { { 1, -1, 0 }, { -1, 1, 0 }, { 1, 1, 0 } };
+      auto buffer = queue->commandBuffer();
+      auto first = buffer->renderCommandEncoder(pass(colour, Indium::LoadAction::Clear));
+      if (!first)
+         return false;
+      first->setRenderPipelineState(texState);
+      first->setFragmentTexture(image, 0);
+      first->setFragmentSamplerState(sampler, 0);
+      first->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      first->endEncoding();
+      auto second = buffer->renderCommandEncoder(pass(colour, Indium::LoadAction::Load));
+      if (!second)
+         return false;
+      second->setRenderPipelineState(blendState);
+      second->setVertexBytes(upper, sizeof(upper), 0);
+      second->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      second->endEncoding();
+      if (!run(buffer, "render_tex_load_blend"))
+         return false;
+      return checkTexels("render_tex_load_blend", texels(colour), [](unsigned x, unsigned y) {
+         return x < y ? rgba(4 * x, 4 * y, 128, 255) : rgba(128, 64, 32, 255);
+      }, 1, true);
+   }
+}
+
+static std::vector<char> readFile(const char *path) {
+   std::ifstream file(path, std::ios::binary);
+   return std::vector<char>((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 }
 
 int main(int argc, char **argv) {
-   if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "--chain"))) {
-      std::fprintf(stderr, "usage: indium_test FILE.metallib [--chain]\n");
+   bool chain = false;
+   const char *renderPath = nullptr;
+   for (int i = 2; i < argc; i++) {
+      if (!std::strcmp(argv[i], "--chain")) {
+         chain = true;
+      } else if (!std::strcmp(argv[i], "--render") && i + 1 < argc) {
+         renderPath = argv[++i];
+      } else {
+         argc = 0;
+         break;
+      }
+   }
+   if (argc < 2) {
+      std::fprintf(stderr, "usage: indium_test FILE.metallib [--chain] [--render TRITEST.metallib]\n");
       return 2;
    }
-   std::ifstream file(argv[1], std::ios::binary);
-   std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+   std::vector<char> bytes = readFile(argv[1]);
    if (bytes.empty()) {
       std::fprintf(stderr, "indium_test: cannot read %s\n", argv[1]);
       return 2;
+   }
+   std::vector<char> renderBytes;
+   if (renderPath) {
+      renderBytes = readFile(renderPath);
+      if (renderBytes.empty()) {
+         std::fprintf(stderr, "indium_test: cannot read %s\n", renderPath);
+         return 2;
+      }
    }
 
    Indium::init();
@@ -471,8 +748,20 @@ int main(int argc, char **argv) {
       ok = testTexSample() && ok;
       ok = testTexWrite() && ok;
    }
-   if (argc == 3 && ok)
+   if (chain && ok)
       ok = testChain() && ok;
+   if (renderPath && ok) {
+      triLibrary = device->newLibrary(renderBytes.data(), renderBytes.size());
+      if (!triLibrary) {
+         std::printf("FAIL: newLibrary %s\n", renderPath);
+         ok = false;
+      } else {
+         ok = testRenderVaryings() && ok;
+         ok = testRenderDepth() && ok;
+         ok = testRenderTextureLoadBlend() && ok;
+      }
+      triLibrary.reset();
+   }
 
    const auto stats = device->statistics();
    std::printf("statistics: %llu bytes in %llu live allocations, %llu made\n",

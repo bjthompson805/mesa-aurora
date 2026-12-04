@@ -69,8 +69,29 @@ pipe_format_of(unsigned mtl)
    case 53:  return PIPE_FORMAT_R32_UINT;           /* R32Uint */
    case 54:  return PIPE_FORMAT_R32_SINT;           /* R32Sint */
    case 123: return PIPE_FORMAT_R32G32B32A32_UINT;  /* RGBA32Uint */
+   /* Depth32Float (SDK MTLPixelFormat.h:143): VK_FORMAT_D32_SFLOAT's
+    * Z32_FLOAT, as hk lays out a depth image (hk_image.c:1620-1647) */
+   case 252: return PIPE_FORMAT_Z32_FLOAT;
    default:  return PIPE_FORMAT_NONE;
    }
+}
+
+unsigned
+agx_metal_pixel_format_to_pipe(unsigned pixel_format)
+{
+   return pipe_format_of(pixel_format);
+}
+
+const struct ail_layout *
+agx_metal_image_layout(const struct agx_metal_image *image)
+{
+   return &image->layout;
+}
+
+unsigned
+agx_metal_image_pipe_format(const struct agx_metal_image *image)
+{
+   return image->format;
 }
 
 /* MTLTextureSwizzle -> pipe_swizzle, as hk_image_view.c vk_swizzle_to_pipe
