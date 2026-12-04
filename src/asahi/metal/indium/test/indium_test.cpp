@@ -613,6 +613,145 @@ namespace {
       return ok && !bad;
    }
 
+   /* two colour targets: tri_vs + tri_fs_mrt writes the vertex colour to
+    * target 0 (as render_varyings) and its complement, alpha kept, to
+    * target 1; both cleared to (0, 0, 0, 1) */
+   bool testRenderMRT() {
+      auto d = colourTarget();
+      d.colorAttachments.push_back(d.colorAttachments[0]);
+      auto state = renderPipeline("tri_vs", "tri_fs_mrt", d);
+      auto colour0 = target(Indium::PixelFormat::RGBA8Unorm);
+      auto colour1 = target(Indium::PixelFormat::RGBA8Unorm);
+      if (!state || !colour0 || !colour1)
+         return false;
+      auto rp = pass(colour0, Indium::LoadAction::Clear);
+      rp.colorAttachments.push_back(rp.colorAttachments[0]);
+      rp.colorAttachments[1].texture = colour1;
+      auto buffer = queue->commandBuffer();
+      auto encoder = buffer->renderCommandEncoder(rp);
+      if (!encoder)
+         return false;
+      encoder->setRenderPipelineState(state);
+      encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      encoder->endEncoding();
+      if (!run(buffer, "render_mrt"))
+         return false;
+      const auto vertexColour = [](unsigned x, unsigned y, bool complement) {
+         if (x >= y)
+            return rgba(0, 0, 0, 255);
+         const double nx = (x + 0.5) / 32 - 1, ny = 1 - (y + 0.5) / 32;
+         const double g = (nx + 1) / 2, b = (ny + 1) / 2, r = 1 - g - b;
+         const double c[3] = {complement ? 1 - r : r, complement ? 1 - g : g, complement ? 1 - b : b};
+         return rgba(unsigned(c[0] * 255 + 0.5), unsigned(c[1] * 255 + 0.5), unsigned(c[2] * 255 + 0.5), 255);
+      };
+      bool ok = checkTexels("render_mrt target 0", texels(colour0),
+                            [&](unsigned x, unsigned y) { return vertexColour(x, y, false); }, 2, true);
+      ok = checkTexels("render_mrt target 1", texels(colour1),
+                       [&](unsigned x, unsigned y) { return vertexColour(x, y, true); }, 2, true) && ok;
+      return ok;
+   }
+
+   /* four colour targets of mixed formats (a G-buffer's shape): tri_fs_mrt4
+    * into RGBA8 (the vertex colour), RGBA16Float ((2.5, -1, 0.25, 1), in
+    * halves 0x4100 0xbc00 0x3400 0x3c00), RGBA8 (the complement) and RGBA8
+    * (blue as grey); all cleared to (0, 0, 0, 1) */
+   bool testRenderMRT4() {
+      auto d = colourTarget();
+      for (int i = 0; i < 3; i++)
+         d.colorAttachments.push_back(d.colorAttachments[0]);
+      d.colorAttachments[1].pixelFormat = Indium::PixelFormat::RGBA16Float;
+      auto state = renderPipeline("tri_vs", "tri_fs_mrt4", d);
+      std::shared_ptr<Indium::Texture> colour[4] = {
+         target(Indium::PixelFormat::RGBA8Unorm), target(Indium::PixelFormat::RGBA16Float),
+         target(Indium::PixelFormat::RGBA8Unorm), target(Indium::PixelFormat::RGBA8Unorm)};
+      if (!state || !colour[0] || !colour[1] || !colour[2] || !colour[3])
+         return false;
+      auto rp = pass(colour[0], Indium::LoadAction::Clear);
+      for (int i = 1; i < 4; i++) {
+         rp.colorAttachments.push_back(rp.colorAttachments[0]);
+         rp.colorAttachments[i].texture = colour[i];
+      }
+      auto buffer = queue->commandBuffer();
+      auto encoder = buffer->renderCommandEncoder(rp);
+      if (!encoder)
+         return false;
+      encoder->setRenderPipelineState(state);
+      encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      encoder->endEncoding();
+      if (!run(buffer, "render_mrt4"))
+         return false;
+      const auto weights = [](unsigned x, unsigned y, double *r, double *g, double *b) {
+         const double nx = (x + 0.5) / 32 - 1, ny = 1 - (y + 0.5) / 32;
+         *g = (nx + 1) / 2;
+         *b = (ny + 1) / 2;
+         *r = 1 - *g - *b;
+      };
+      const auto byte = [](double v) { return unsigned(v * 255 + 0.5); };
+      bool ok = checkTexels("render_mrt4 target 0", texels(colour[0]), [&](unsigned x, unsigned y) {
+         double r, g, b;
+         weights(x, y, &r, &g, &b);
+         return x < y ? rgba(byte(r), byte(g), byte(b), 255) : rgba(0, 0, 0, 255);
+      }, 2, true);
+      ok = checkTexels("render_mrt4 target 2", texels(colour[2]), [&](unsigned x, unsigned y) {
+         double r, g, b;
+         weights(x, y, &r, &g, &b);
+         return x < y ? rgba(byte(1 - r), byte(1 - g), byte(1 - b), 255) : rgba(0, 0, 0, 255);
+      }, 2, true) && ok;
+      ok = checkTexels("render_mrt4 target 3", texels(colour[3]), [&](unsigned x, unsigned y) {
+         double r, g, b;
+         weights(x, y, &r, &g, &b);
+         return x < y ? rgba(byte(b), byte(b), byte(b), 255) : rgba(0, 0, 0, 255);
+      }, 2, true) && ok;
+      std::vector<uint16_t> halves(S * S * 4, 0xdead);
+      colour[1]->getBytes(Indium::Region::make2D(0, 0, S, S), 0, halves.data(), S * 8);
+      unsigned bad = 0;
+      for (unsigned y = 0; y < S; y++) {
+         for (unsigned x = 0; x < S; x++) {
+            if (x == y)
+               continue;
+            static const uint16_t inside[4] = {0x4100, 0xbc00, 0x3400, 0x3c00}, outside[4] = {0, 0, 0, 0x3c00};
+            const uint16_t *want = x < y ? inside : outside;
+            if (std::memcmp(&halves[(y * S + x) * 4], want, 8) && bad++ < 4)
+               std::printf("render_mrt4 target 1: (%u, %u) = %04x %04x %04x %04x\n", x, y,
+                           halves[(y * S + x) * 4], halves[(y * S + x) * 4 + 1],
+                           halves[(y * S + x) * 4 + 2], halves[(y * S + x) * 4 + 3]);
+         }
+      }
+      std::printf("render_mrt4 target 1 (RGBA16Float): %s: %u wrong\n", bad ? "FAIL" : "PASS", bad);
+      return ok && !bad;
+   }
+
+   /* the blend colour: tri_vs + tri_fs_blend (1, 0.5, 0.25, 0.5) blended
+    * BlendColor / Zero (alpha BlendAlpha / Zero) with setBlendColor(0.5, 1,
+    * 0.5, 0.5): the covered texels (x < y) are (128, 128, 32, 64), the rest
+    * the clear colour */
+   bool testRenderBlendColor() {
+      auto d = colourTarget();
+      auto &c = d.colorAttachments[0];
+      c.blendingEnabled = true;
+      c.sourceRGBBlendFactor = Indium::BlendFactor::BlendColor;
+      c.destinationRGBBlendFactor = Indium::BlendFactor::Zero;
+      c.sourceAlphaBlendFactor = Indium::BlendFactor::BlendAlpha;
+      c.destinationAlphaBlendFactor = Indium::BlendFactor::Zero;
+      auto state = renderPipeline("tri_vs", "tri_fs_blend", d);
+      auto colour = target(Indium::PixelFormat::RGBA8Unorm);
+      if (!state || !colour)
+         return false;
+      auto buffer = queue->commandBuffer();
+      auto encoder = buffer->renderCommandEncoder(pass(colour, Indium::LoadAction::Clear));
+      if (!encoder)
+         return false;
+      encoder->setRenderPipelineState(state);
+      encoder->setBlendColor(0.5f, 1.0f, 0.5f, 0.5f);
+      encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      encoder->endEncoding();
+      if (!run(buffer, "render_blend_color"))
+         return false;
+      return checkTexels("render_blend_color", texels(colour), [](unsigned x, unsigned y) {
+         return x < y ? rgba(128, 128, 32, 64) : rgba(0, 0, 0, 255);
+      }, 1, true);
+   }
+
    /* two passes on one target in one command buffer: tri_vs + tri_fs_tex
     * samples a 64x64 RGBA8 texture of (4x, 4y, 128, 255) (nearest) over the
     * lower-left triangle; then a pass that loads it and draws the other
@@ -759,6 +898,9 @@ int main(int argc, char **argv) {
          ok = testRenderVaryings() && ok;
          ok = testRenderDepth() && ok;
          ok = testRenderTextureLoadBlend() && ok;
+         ok = testRenderBlendColor() && ok;
+         ok = testRenderMRT() && ok;
+         ok = testRenderMRT4() && ok;
       }
       triLibrary.reset();
    }

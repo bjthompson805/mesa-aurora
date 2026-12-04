@@ -164,8 +164,8 @@ main(int argc, char **argv)
    struct agx_metal_render_pipeline_desc pd = {
       .vs = &vs,
       .fs = &fs_colour,
-      .colour_format = PIPE_FORMAT_R8G8B8A8_UNORM,
-      .blend = {.write_mask = 0xf},
+      .colour_formats = {PIPE_FORMAT_R8G8B8A8_UNORM},
+      .blend = {{.write_mask = 0xf}},
       .samples = 1,
    };
    pd.attributes[0] = (struct agx_metal_vertex_attribute){PIPE_FORMAT_R32G32_FLOAT, 0, 0};
@@ -239,9 +239,9 @@ main(int argc, char **argv)
    draw.vertex_buffer_size[0] = sizeof(vertices);
 
    struct agx_metal_pass_desc pass_desc = {
-      .colour = {.layout = &layout, .base = rt->va->addr, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
-                 .load = AGX_METAL_CLEAR, .store = AGX_METAL_STORE,
-                 .clear_colour = {0, 0, 0, 1}},
+      .colour = {{.layout = &layout, .base = rt->va->addr, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                  .load = AGX_METAL_CLEAR, .store = AGX_METAL_STORE,
+                  .clear_colour = {0, 0, 0, 1}}},
       .width = W,
       .height = H,
    };
@@ -255,7 +255,7 @@ main(int argc, char **argv)
    if (!agx_metal_pass_draw(pass, &draw, &err) || !agx_metal_pass_end(pass, &cmds[0], &err))
       FAIL("pass 1: %s", err);
 
-   pass_desc.colour.load = AGX_METAL_LOAD;
+   pass_desc.colour[0].load = AGX_METAL_LOAD;
    pass = agx_metal_pass_begin(rctx, &alloc, &pass_desc, &err);
    if (!pass)
       FAIL("pass 2: %s", err);

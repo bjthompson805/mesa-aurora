@@ -6,7 +6,7 @@
  * render command encoders on agx_metal_render.h (pipelines, passes, draws
  * built as Honeykrisp renders on M5). What the render API's v1 does not
  * handle -- several colour targets, stencil, multisampling, indirect
- * draws, blend colour factors -- is refused with a log, never faked.
+ * draws -- is refused with a log, never faked.
  */
 
 #include "indium_agx.hpp"
@@ -71,37 +71,40 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
    desc.fs = fsFunction->compiled()->shader;
    desc.samples = 1;
 
-   /* the colour target: one (agx_metal_render.h v1) */
+   /* the colour targets, by Metal index (the render API checks the layout
+    * against the M5's tile programs) */
    unsigned targets = 0;
-   const Indium::RenderPipelineColorAttachmentDescriptor *colour = nullptr;
    for (size_t i = 0; i < d.colorAttachments.size(); ++i) {
-      if (d.colorAttachments[i].pixelFormat == Indium::PixelFormat::Invalid)
+      const auto *colour = &d.colorAttachments[i];
+      if (colour->pixelFormat == Indium::PixelFormat::Invalid)
          continue;
-      if (i != 0 || ++targets > 1) {
-         INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with a colour target other than 0");
+      if (i >= AGX_METAL_MAX_COLOUR_TARGETS) {
+         log("newRenderPipelineState: colour attachment %zu past the %d Metal has", i,
+             AGX_METAL_MAX_COLOUR_TARGETS);
          return nullptr;
       }
-      colour = &d.colorAttachments[i];
+      targets++;
+      desc.colour_formats[i] = (enum pipe_format)agx_metal_pixel_format_to_pipe(unsigned(colour->pixelFormat));
+      if (desc.colour_formats[i] == PIPE_FORMAT_NONE) {
+         log("newRenderPipelineState: colour pixel format %zu not handled", size_t(colour->pixelFormat));
+         return nullptr;
+      }
+      struct agx_metal_blend &blend = desc.blend[i];
+      blend.enable = colour->blendingEnabled;
+      blend.write_mask = writeMaskOf(colour->writeMask);
+      if (colour->blendingEnabled &&
+          (!agx_metal_blend_factor(unsigned(colour->sourceRGBBlendFactor), &blend.rgb_src) ||
+           !agx_metal_blend_factor(unsigned(colour->destinationRGBBlendFactor), &blend.rgb_dst) ||
+           !agx_metal_blend_factor(unsigned(colour->sourceAlphaBlendFactor), &blend.alpha_src) ||
+           !agx_metal_blend_factor(unsigned(colour->destinationAlphaBlendFactor), &blend.alpha_dst) ||
+           !agx_metal_blend_op(unsigned(colour->rgbBlendOperation), &blend.rgb_func) ||
+           !agx_metal_blend_op(unsigned(colour->alphaBlendOperation), &blend.alpha_func))) {
+         log("newRenderPipelineState: a blend factor or operation out of range");
+         return nullptr;
+      }
    }
-   if (!colour) {
+   if (!targets) {
       INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState without a colour target");
-      return nullptr;
-   }
-   desc.colour_format = (enum pipe_format)agx_metal_pixel_format_to_pipe(unsigned(colour->pixelFormat));
-   if (desc.colour_format == PIPE_FORMAT_NONE) {
-      log("newRenderPipelineState: colour pixel format %zu not handled", size_t(colour->pixelFormat));
-      return nullptr;
-   }
-   desc.blend.enable = colour->blendingEnabled;
-   desc.blend.write_mask = writeMaskOf(colour->writeMask);
-   if (colour->blendingEnabled &&
-       (!agx_metal_blend_factor(unsigned(colour->sourceRGBBlendFactor), &desc.blend.rgb_src) ||
-        !agx_metal_blend_factor(unsigned(colour->destinationRGBBlendFactor), &desc.blend.rgb_dst) ||
-        !agx_metal_blend_factor(unsigned(colour->sourceAlphaBlendFactor), &desc.blend.alpha_src) ||
-        !agx_metal_blend_factor(unsigned(colour->destinationAlphaBlendFactor), &desc.blend.alpha_dst) ||
-        !agx_metal_blend_op(unsigned(colour->rgbBlendOperation), &desc.blend.rgb_func) ||
-        !agx_metal_blend_op(unsigned(colour->alphaBlendOperation), &desc.blend.alpha_func))) {
-      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with blend colour factors");
       return nullptr;
    }
 
@@ -212,7 +215,7 @@ uint64_t RenderCommandEncoder::alloc(enum agx_metal_mem_kind kind, size_t size, 
    return b.memory->va() + at;
 }
 
-/* the attachments (agx_metal_render.h v1: colour target 0 and an optional
+/* the attachments (agx_metal_render.h: colour targets, an optional
  * Depth32Float attachment, one sample, one layer) */
 bool RenderCommandEncoder::init() {
    const auto &d = _descriptor;
@@ -226,44 +229,49 @@ bool RenderCommandEncoder::init() {
                                  "counters or layered rendering");
       return false;
    }
-   std::shared_ptr<Texture> colour;
+   struct agx_metal_pass_desc pass {};
+   size_t width = 0, height = 0;
    for (size_t i = 0; i < d.colorAttachments.size(); ++i) {
-      if (!d.colorAttachments[i].texture)
+      const auto &ca = d.colorAttachments[i];
+      if (!ca.texture)
          continue;
-      if (i != 0) {
-         INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with colour attachments other than 0");
+      auto colour = std::dynamic_pointer_cast<Texture>(ca.texture);
+      if (!colour || i >= AGX_METAL_MAX_COLOUR_TARGETS) {
+         log("renderCommandEncoder: colour attachment %zu is not a texture of this device", i);
          return false;
       }
-      colour = std::dynamic_pointer_cast<Texture>(d.colorAttachments[i].texture);
+      if (ca.resolveTexture || ca.storeAction == Indium::StoreAction::MultisampleResolve ||
+          ca.storeAction == Indium::StoreAction::StoreAndMultisampleResolve || ca.slice || ca.depthPlane) {
+         INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with resolves or other slices");
+         return false;
+      }
+      struct agx_metal_attachment &att = pass.colour[i];
+      att.layout = agx_metal_image_layout(colour->image());
+      att.base = colour->va();
+      att.level = unsigned(ca.level);
+      att.layer = 0;
+      att.format = (enum pipe_format)agx_metal_image_pipe_format(colour->image());
+      /* Load loads; Clear, DontCare and Default clear (a defined start, my
+       * choice); the end of tile always stores */
+      att.load = ca.loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
+      att.store = AGX_METAL_STORE;
+      att.clear_colour[0] = float(ca.clearColor.red);
+      att.clear_colour[1] = float(ca.clearColor.green);
+      att.clear_colour[2] = float(ca.clearColor.blue);
+      att.clear_colour[3] = float(ca.clearColor.alpha);
+      /* the render area: the attachments' size (Metal makes them equal) */
+      if (!width) {
+         width = std::max<size_t>(colour->width() >> ca.level, 1);
+         height = std::max<size_t>(colour->height() >> ca.level, 1);
+      }
+      _retained.push_back(colour);
    }
-   if (!colour) {
-      INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder without colour attachment 0 of this device");
+   if (!width) {
+      INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder without a colour attachment");
       return false;
    }
-   const auto &ca = d.colorAttachments[0];
-   if (ca.resolveTexture || ca.storeAction == Indium::StoreAction::MultisampleResolve ||
-       ca.storeAction == Indium::StoreAction::StoreAndMultisampleResolve || ca.slice || ca.depthPlane) {
-      INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with resolves or other slices");
-      return false;
-   }
-
-   struct agx_metal_pass_desc pass {};
-   pass.colour.layout = agx_metal_image_layout(colour->image());
-   pass.colour.base = colour->va();
-   pass.colour.level = unsigned(ca.level);
-   pass.colour.layer = 0;
-   pass.colour.format = (enum pipe_format)agx_metal_image_pipe_format(colour->image());
-   /* Load loads; Clear, DontCare and Default clear (agx_metal_render.c:
-    * a defined start, my choice); the end of tile always stores */
-   pass.colour.load = ca.loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
-   pass.colour.store = AGX_METAL_STORE;
-   pass.colour.clear_colour[0] = float(ca.clearColor.red);
-   pass.colour.clear_colour[1] = float(ca.clearColor.green);
-   pass.colour.clear_colour[2] = float(ca.clearColor.blue);
-   pass.colour.clear_colour[3] = float(ca.clearColor.alpha);
-   pass.width = uint32_t(d.renderTargetWidth ? d.renderTargetWidth : std::max<size_t>(colour->width() >> ca.level, 1));
-   pass.height = uint32_t(d.renderTargetHeight ? d.renderTargetHeight : std::max<size_t>(colour->height() >> ca.level, 1));
-   _retained.push_back(colour);
+   pass.width = uint32_t(d.renderTargetWidth ? d.renderTargetWidth : width);
+   pass.height = uint32_t(d.renderTargetHeight ? d.renderTargetHeight : height);
 
    if (d.depthAttachment && d.depthAttachment->texture) {
       auto depth = std::dynamic_pointer_cast<Texture>(d.depthAttachment->texture);
@@ -382,8 +390,11 @@ void RenderCommandEncoder::setScissorRects(const std::vector<Indium::ScissorRect
    setScissorRects(rects.data(), rects.size());
 }
 
-void RenderCommandEncoder::setBlendColor(float, float, float, float) {
-   INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::setBlendColor");
+void RenderCommandEncoder::setBlendColor(float red, float green, float blue, float alpha) {
+   _blendColor[0] = red;
+   _blendColor[1] = green;
+   _blendColor[2] = blue;
+   _blendColor[3] = alpha;
 }
 
 void RenderCommandEncoder::setDepthStencilState(const std::shared_ptr<Indium::DepthStencilState> &state) {
@@ -683,6 +694,7 @@ void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method) {
                                               : AGX_METAL_CULL_NONE;
    d.front_ccw = _winding == Indium::Winding::CounterClockwise;
    d.wireframe = _fill == Indium::TriangleFillMode::Lines;
+   std::memcpy(d.blend_constant, _blendColor, sizeof(d.blend_constant));
    if (_depthStencil) {
       const auto &ds = _depthStencil->descriptor();
       /* Metal's depth test is always on with a depth attachment; Always and

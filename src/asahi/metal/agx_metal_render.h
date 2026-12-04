@@ -11,10 +11,11 @@
  * tables (agx_metal.h) and submits the pass's render command with
  * agx_metal_submit_commands().
  *
- * v1 (what metal_draw has proven on the GPU, generalized): one colour target
- * and an optional Depth32Float attachment, one sample, any number of draws,
- * indexed or not, instanced. Anything else is refused with a reason, never
- * approximated.
+ * Handled: up to eight colour targets in the layouts the M5's tile programs
+ * take (agx_g17p_rt0_tile_layout_supported, as Honeykrisp), an optional
+ * Depth32Float attachment, one sample, blend constants, any number of
+ * draws, indexed or not, instanced. Anything else is refused with a reason,
+ * never approximated.
  */
 
 #ifndef AGX_METAL_RENDER_H
@@ -72,7 +73,7 @@ void agx_metal_render_context_destroy(struct agx_metal_render_context *ctx);
 enum pipe_format agx_metal_vertex_format(unsigned mtl_vertex_format);
 
 /* an MTLBlendFactor / MTLBlendOperation as pipe_blendfactor /
- * pipe_blend_func; false when not handled (the blend colour factors) */
+ * pipe_blend_func; false when out of range */
 bool agx_metal_blend_factor(unsigned mtl_factor, unsigned *pipe_factor);
 bool agx_metal_blend_op(unsigned mtl_op, unsigned *pipe_func);
 
@@ -96,12 +97,16 @@ struct agx_metal_blend {
    unsigned alpha_func, alpha_src, alpha_dst;
 };
 
+/* Metal's colour attachments (MTLRenderPipelineDescriptor colorAttachments) */
+#define AGX_METAL_MAX_COLOUR_TARGETS 8
+
 struct agx_metal_render_pipeline_desc {
    const struct agx_metal_shader *vs, *fs;
    struct agx_metal_vertex_attribute attributes[AGX_METAL_MAX_VERTEX_ATTRIBS];
    struct agx_metal_vertex_layout layouts[AGX_METAL_MAX_VERTEX_BUFFERS];
-   enum pipe_format colour_format; /* PIPE_FORMAT_NONE: no colour target */
-   struct agx_metal_blend blend;
+   /* each colour target's format (PIPE_FORMAT_NONE: none) and blend */
+   enum pipe_format colour_formats[AGX_METAL_MAX_COLOUR_TARGETS];
+   struct agx_metal_blend blend[AGX_METAL_MAX_COLOUR_TARGETS];
    enum pipe_format depth_format;  /* PIPE_FORMAT_NONE or Z32_FLOAT */
    unsigned samples;               /* 1 */
 };
@@ -140,7 +145,8 @@ struct agx_metal_attachment {
 };
 
 struct agx_metal_pass_desc {
-   struct agx_metal_attachment colour;
+   /* the colour attachments by Metal index (layout NULL: none) */
+   struct agx_metal_attachment colour[AGX_METAL_MAX_COLOUR_TARGETS];
    struct agx_metal_attachment depth;
    uint32_t width, height; /* the render area: the attachments' size */
 };
@@ -178,6 +184,8 @@ struct agx_metal_draw {
    enum agx_metal_cull cull;
    bool front_ccw;
    bool wireframe;
+   /* the blend colour (setBlendColor) the blend constant factors read */
+   float blend_constant[4];
    struct agx_metal_depth_state depth;
    enum agx_metal_primitive primitive;
    uint32_t vertex_start, vertex_count;

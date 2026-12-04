@@ -18,6 +18,7 @@
 #include "agx_metal.h"
 #include "agx_metal_dispatch.h"
 #include "agx3_graphics_program.h"
+#include "asahi/compiler/agx_nir.h"
 #include "asahi/layout/layout.h"
 #include "asahi/lib/agx_abi.h"
 #include "asahi/lib/agx_bg_eot.h"
@@ -169,8 +170,8 @@ agx_metal_vertex_format(unsigned mtl)
 }
 
 /* MTLBlendFactor (SDK MTLRenderPipeline.h) -> pipe_blendfactor, as
- * vk_blend_factor_to_pipe maps Vulkan's. The blend colour factors need the
- * epilog's blend constants (not wired yet): refused. */
+ * vk_blend_factor_to_pipe maps Vulkan's; the blend colour factors read the
+ * draw's blend constant (agx_metal_draw::blend_constant). */
 bool
 agx_metal_blend_factor(unsigned mtl, unsigned *out)
 {
@@ -181,7 +182,8 @@ agx_metal_blend_factor(unsigned mtl, unsigned *out)
       [6] = PIPE_BLENDFACTOR_DST_COLOR,      [7] = PIPE_BLENDFACTOR_INV_DST_COLOR,
       [8] = PIPE_BLENDFACTOR_DST_ALPHA,      [9] = PIPE_BLENDFACTOR_INV_DST_ALPHA,
       [10] = PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,
-      [11] = -1, [12] = -1, [13] = -1, [14] = -1, /* blend colour / alpha */
+      [11] = PIPE_BLENDFACTOR_CONST_COLOR,   [12] = PIPE_BLENDFACTOR_INV_CONST_COLOR,
+      [13] = PIPE_BLENDFACTOR_CONST_ALPHA,   [14] = PIPE_BLENDFACTOR_INV_CONST_ALPHA,
       [15] = PIPE_BLENDFACTOR_SRC1_COLOR,    [16] = PIPE_BLENDFACTOR_INV_SRC1_COLOR,
       [17] = PIPE_BLENDFACTOR_SRC1_ALPHA,    [18] = PIPE_BLENDFACTOR_INV_SRC1_ALPHA,
    };
@@ -227,7 +229,18 @@ struct agx_metal_render_pipeline {
     * slots, the attributes read in order) */
    unsigned nr_slots;
    uint8_t slot_attribute[AGX_MAX_VBUFS];
+   /* a blend factor reads the blend constant: the epilog's four uniforms
+    * from blend_constant_base (halves), loaded per draw */
+   bool uses_blend_constant;
+   uint16_t blend_constant_base;
 };
+
+static bool
+blend_factor_is_constant(unsigned f)
+{
+   return f == PIPE_BLENDFACTOR_CONST_COLOR || f == PIPE_BLENDFACTOR_INV_CONST_COLOR ||
+          f == PIPE_BLENDFACTOR_CONST_ALPHA || f == PIPE_BLENDFACTOR_INV_CONST_ALPHA;
+}
 
 /* A prolog or epilog part, as hk_get_prolog_epilog_locked
  * (hk_cmd_draw.c:6768-6852) builds it. */
@@ -299,7 +312,13 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
       REFUSE("multisampling is not handled yet");
    if (desc->depth_format != PIPE_FORMAT_NONE && desc->depth_format != PIPE_FORMAT_Z32_FLOAT)
       REFUSE("depth formats other than Depth32Float are not handled yet");
-   if (desc->colour_format == PIPE_FORMAT_NONE)
+   /* the colour targets: up to the last one given */
+   unsigned nr_targets = 0;
+   for (unsigned rt = 0; rt < AGX_METAL_MAX_COLOUR_TARGETS; ++rt) {
+      if (desc->colour_formats[rt] != PIPE_FORMAT_NONE)
+         nr_targets = rt + 1;
+   }
+   if (!nr_targets)
       REFUSE("a pipeline without a colour target is not handled yet");
    if (vs->uvs.relocatable)
       REFUSE("relocatable UVS layout not handled (hk_shader.c:9658-9664)");
@@ -309,11 +328,16 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
    /* the tilebuffer: hk_tilebuffer_layout's M5 branch (hk_cmd_draw.c:3516-
     * 3548); the padded and scaled formats (hk_image.h:185-240) are the
     * caller's view format here */
-   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {desc->colour_format};
-   p->tib = agx_build_tilebuffer_layout_resident(formats, 1, 1, false,
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {0};
+   memcpy(formats, desc->colour_formats, nr_targets * sizeof(formats[0]));
+   p->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, 1, false,
                                                  AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
    if (agx_tilebuffer_spills(&p->tib))
       REFUSE("spilled render targets are not handled yet");
+   /* the tile layouts the M5's tile programs take (hk_cmd_draw.c:1062,
+    * agx_g17p_rt0_tile_layout_supported) */
+   if (!agx_g17p_rt0_tile_layout_supported(&p->tib))
+      REFUSE("colour targets outside the M5's tile layouts (agx_g17p_rt0_tile_layout_supported)");
 
    p->vs_code = upload_code(dev, &vs->part, "metal VS code");
    p->fs_code = upload_code(dev, &fs->part, "metal FS code");
@@ -412,18 +436,44 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
    epilog_key.resident_mask = p->tib.resident_mask;
    epilog_key.max_bytes_per_tile = p->tib.max_bytes_per_tile;
    epilog_key.max_samples_per_tile = p->tib.max_samples_per_tile;
-   epilog_key.rt_formats[0] = desc->colour_format;
-   const struct agx_metal_blend *bl = &desc->blend;
-   epilog_key.blend.rt[0] = (struct agx_blend_rt_key){ /* 10586-10618 */
-      .colormask = bl->write_mask,
-      .mode = bl->enable
-                 ? agx_pack_blend_standard(pipe_blend(bl->rgb_func), pipe_blend(bl->rgb_src),
-                                           pipe_blend(bl->rgb_dst), pipe_blend(bl->alpha_func),
-                                           pipe_blend(bl->alpha_src), pipe_blend(bl->alpha_dst))
-                 : agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
-                                           PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
-                                           PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
-   };
+   memcpy(epilog_key.rt_formats, formats, sizeof(formats));
+   /* the blend constant: hk_g17p_relocated_blend_constant_base (hk_cmd_draw.c:
+    * 10145-10163, applied 10533-10540): the epilog's four uniforms go after
+    * every range of the main part, here also after the argument table's
+    * (AGX_METAL_FRAGMENT_TABLE_UNIFORM + 4), as halves 0..7 hold the heaps */
+   for (unsigned rt = 0; rt < nr_targets; ++rt) {
+      const struct agx_metal_blend *bl = &desc->blend[rt];
+      p->uses_blend_constant |=
+         formats[rt] != PIPE_FORMAT_NONE && bl->enable &&
+         (blend_factor_is_constant(bl->rgb_src) || blend_factor_is_constant(bl->rgb_dst) ||
+          blend_factor_is_constant(bl->alpha_src) || blend_factor_is_constant(bl->alpha_dst));
+   }
+   if (p->uses_blend_constant) {
+      unsigned base = MAX3(AGX_G17P_TXF_ROOT_HALFS, AGX_METAL_FRAGMENT_TABLE_UNIFORM + 4,
+                           fs->part.info.push_count);
+      if (fs->part.info.rodata.size_16)
+         base = MAX2(base, fs->part.info.rodata.base_uniform + fs->part.info.rodata.size_16);
+      base = ALIGN_POT(base, 2);
+      if (base > 512 - 8)
+         REFUSE("no uniforms left for the blend constant");
+      p->blend_constant_base = base;
+      epilog_key.blend_constant_base = base;
+   }
+   for (unsigned rt = 0; rt < nr_targets; ++rt) {
+      const struct agx_metal_blend *bl = &desc->blend[rt];
+      if (formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+      epilog_key.blend.rt[rt] = (struct agx_blend_rt_key){ /* 10586-10618 */
+         .colormask = bl->write_mask,
+         .mode = bl->enable
+                    ? agx_pack_blend_standard(pipe_blend(bl->rgb_func), pipe_blend(bl->rgb_src),
+                                              pipe_blend(bl->rgb_dst), pipe_blend(bl->alpha_func),
+                                              pipe_blend(bl->alpha_src), pipe_blend(bl->alpha_dst))
+                    : agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+                                              PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
+                                              PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+      };
+   }
    if (!compile_part(dev, agx_nir_fs_epilog, &epilog_key, true, true, 1, &epilog))
       REFUSE("fragment epilog compile failed");
    if (!agx_fast_link(&p->linked_fs, dev, true, (struct agx_shader_part *)&fs->part,
@@ -648,19 +698,172 @@ pack_background(const struct agx_metal_attachment *att, struct hk_native_texture
    return hk_pack_native_texture(agx_chip_descriptor_generation(CHIP), out, &cfg);
 }
 
-/* A clear, load or store program of a one-target M5 render:
- * hk_build_bg_eot_program (hk_cmd_draw.c:2683-2877) into hk_build_m5_bg_eot
- * (2489-2678). */
+/* The state-loader program of a tile shader with its uniform ranges
+ * (hk_build_m5_bg_eot 2639-2675, hk_build_m5_mrt_bg_eot alike). */
 static bool
-build_tile_program(struct agx_metal_pass *pass, enum agx_bg_eot_op op,
-                   struct tile_program *out, const char **why)
+finish_tile_program(struct agx_metal_pass *pass, const struct agx_bg_eot_shader *shader,
+                    const struct agx_tilebuffer_layout *tib, struct agx3_ioto_uniform_range *ranges,
+                    unsigned count, bool store, struct tile_program *out, const char **why)
 {
    const struct agx_metal_allocator *alloc = pass->alloc;
-   const struct agx_metal_attachment *att = &pass->desc.colour;
-   const bool store = op == AGX_EOT_STORE;
+   size_t capacity;
+   if (!agx3_g17g_graphics_program_bound(CHIP, ranges, count, &capacity))
+      REFUSE("tile program bound");
+   void *map;
+   const uint64_t program_va =
+      alloc->alloc(alloc->ctx, AGX_METAL_MEM_PROGRAM, capacity, AGX_IOTO_PROGRAM_ALIGNMENT, &map);
+   if (!program_va)
+      REFUSE("out of program memory");
+   const struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = program_va,
+      .shader_va = shader->ptr + shader->info.main_offset,
+      .shader_binary_size = shader->info.binary_size,
+      .scratch_size = shader->info.scratch_size,
+      .nr_gprs = shader->info.nr_gprs,
+      .compiler_d_valid = shader->info.agx3_staging_known,
+      .compiler_d = (uint32_t)shader->info.agx3_staging_halfs * 2,
+      .fragment = true,
+      .imageblock = {tib->sample_size_B, tib->nr_samples, tib->tile_size},
+      .uniform_ranges = ranges,
+      .uniform_range_count = count,
+   };
+   struct agx3_g17p_graphics_program program;
+   if (!agx3_g17g_tile_program_generate(CHIP, &desc, store, &program) ||
+       program.length > capacity)
+      REFUSE("tile program generate refused");
+   memcpy(map, program.bytes, program.length);
+   *out = (struct tile_program){
+      .usc = program_va,
+      .primary_storage_B = desc.scratch_size,
+      .staging_storage_B = desc.compiler_d,
+      .rsrc_spec = store ? 0 : UINT64_C(0xffff800000000040), /* one sample */
+   };
+   return true;
+fail:
+   return false;
+}
+
+/* The clear, load or store program of a render with several colour
+ * targets: hk_build_m5_mrt_bg_eot (hk_cmd_draw.c:2214-2433), one sample, no
+ * resolve. OPS: each target's operation (AGX_BG_EOT_NONE where there is no
+ * attachment). */
+static bool
+build_mrt_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
+                       unsigned count, bool store, struct tile_program *out, const char **why)
+{
+   const struct agx_metal_allocator *alloc = pass->alloc;
    struct agx_bg_eot_key key;
    memset(&key, 0, sizeof(key));
    key.tib = pass->tib;
+   key.tib.layered = false;
+   unsigned active[AGX_METAL_MAX_COLOUR_TARGETS], active_count = 0;
+   bool loads = false, clears = false;
+   for (unsigned rt = 0; rt < count; ++rt) {
+      key.op[rt] = ops[rt];
+      if (ops[rt] == AGX_BG_EOT_NONE)
+         continue;
+      if (store ? ops[rt] != AGX_EOT_STORE : ops[rt] != AGX_BG_LOAD && ops[rt] != AGX_BG_CLEAR)
+         REFUSE("tile operation");
+      active[active_count++] = rt;
+      loads |= ops[rt] == AGX_BG_LOAD;
+      clears |= ops[rt] == AGX_BG_CLEAR;
+   }
+   key.mixed_mrt = true;                    /* 2287 */
+   const unsigned clear_base = loads ? 8 : 4; /* 2289-2291 */
+   if (clears)
+      key.reserved_preamble = clear_base + 8 * count;
+   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&pass->ctx->bg_eot, &key);
+   if (!shader || !shader->info.nr_gprs || !shader->info.agx3_staging_known ||
+       shader->info.scratch_size || shader->info.has_preamble ||
+       shader->info.push_count != key.reserved_preamble || shader->info.uses_txf != loads)
+      REFUSE("multi-target tile shader refused");
+
+   struct agx3_ioto_uniform_range ranges[3];
+   unsigned range_count = 0;
+   if (store) {
+      /* 2302-2333: the stored targets' PBEs, contiguous; U0 their table,
+       * U4 + 4i each one's tile offset */
+      struct hk_native_pbe_descriptor descriptors[AGX_METAL_MAX_COLOUR_TARGETS];
+      uint64_t arguments[1 + AGX_METAL_MAX_COLOUR_TARGETS] = {0};
+      for (unsigned i = 0; i < active_count; ++i) {
+         if (!pack_eot_pbe(&pass->desc.colour[active[i]], &descriptors[i]))
+            REFUSE("end-of-tile PBE refused");
+         arguments[1 + i] = agx_tilebuffer_offset_B(&key.tib, active[i]);
+      }
+      arguments[0] = alloc_upload(alloc, AGX_METAL_MEM_DATA, descriptors,
+                                  active_count * sizeof(descriptors[0]), 32);
+      const uint64_t table = arguments[0]
+         ? alloc_upload(alloc, AGX_METAL_MEM_DATA, arguments, 8 * (1 + active_count), 16) : 0;
+      if (!table)
+         REFUSE("out of memory");
+      ranges[range_count++] = (struct agx3_ioto_uniform_range){0, 4 * (1 + active_count), table};
+   } else {
+      if (loads) {
+         /* 2335-2352: a background texture per loaded target, two
+          * descriptor slots per target; the texel-fetch sampler table */
+         struct hk_native_texture_descriptor descriptors[2 * AGX_METAL_MAX_COLOUR_TARGETS];
+         memset(descriptors, 0, sizeof(descriptors));
+         for (unsigned rt = 0; rt < count; ++rt) {
+            if (ops[rt] == AGX_BG_LOAD && !pack_background(&pass->desc.colour[rt], &descriptors[2 * rt]))
+               REFUSE("background texture refused");
+         }
+         const uint64_t textures = alloc_upload(alloc, AGX_METAL_MEM_DATA, descriptors,
+                                                2 * count * sizeof(descriptors[0]), 32);
+         const uint64_t pointers[] = {textures, pass->ctx->txf_sampler->va->addr};
+         const uint64_t table =
+            textures ? alloc_upload(alloc, AGX_METAL_MEM_DATA, pointers, sizeof(pointers), 16) : 0;
+         if (!table)
+            REFUSE("out of memory");
+         ranges[range_count++] = (struct agx3_ioto_uniform_range){0, 4, table};
+         ranges[range_count++] = (struct agx3_ioto_uniform_range){4, 4, table + 8};
+      }
+      if (clears) {
+         /* 2354-2364: every target's clear colour, 16 bytes each */
+         float colours[AGX_METAL_MAX_COLOUR_TARGETS][4];
+         memset(colours, 0, sizeof(colours));
+         for (unsigned rt = 0; rt < count; ++rt) {
+            if (ops[rt] == AGX_BG_CLEAR)
+               memcpy(colours[rt], pass->desc.colour[rt].clear_colour, sizeof(colours[rt]));
+         }
+         const uint64_t table = alloc_upload(alloc, AGX_METAL_MEM_DATA, colours, 16 * count, 16);
+         if (!table)
+            REFUSE("out of memory");
+         ranges[range_count++] = (struct agx3_ioto_uniform_range){clear_base, 8 * count, table};
+      }
+   }
+   return finish_tile_program(pass, shader, &key.tib, ranges, range_count, store, out, why);
+fail:
+   return false;
+}
+
+/* A clear, load or store program of a one-target M5 render:
+ * hk_build_bg_eot_program (hk_cmd_draw.c:2683-2877) into hk_build_m5_bg_eot
+ * (2489-2678), the target compacted to slot 0 (2504-2525); several targets
+ * go to build_mrt_tile_program (2509-2515). */
+static bool
+build_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
+                   bool store, struct tile_program *out, const char **why)
+{
+   const struct agx_metal_allocator *alloc = pass->alloc;
+   /* the targets in the tile (agx_tilebuffer_compact's count, 2507-2509),
+    * whatever their operation */
+   unsigned count = 0, present = 0, logical = 0;
+   for (unsigned rt = 0; rt < AGX_METAL_MAX_COLOUR_TARGETS; ++rt) {
+      if (pass->desc.colour[rt].layout) {
+         count = rt + 1;
+         present++;
+         logical = rt;
+      }
+   }
+   if (present > 1)
+      return build_mrt_tile_program(pass, ops, count, store, out, why);
+   const struct agx_metal_attachment *att = &pass->desc.colour[logical];
+   const enum agx_bg_eot_op op = ops[logical];
+   if (!present || op == AGX_BG_EOT_NONE)
+      REFUSE("a tile program that touches no colour target is not handled yet");
+   struct agx_bg_eot_key key;
+   memset(&key, 0, sizeof(key));
+   agx_tilebuffer_compact(&pass->tib, &key.tib, NULL);
    key.tib.layered = false;
    key.op[0] = op;
    if (op == AGX_BG_CLEAR) /* 2571-2572 */
@@ -677,7 +880,7 @@ build_tile_program(struct agx_metal_pass *pass, enum agx_bg_eot_op op,
       REFUSE("tile shader refused");
 
    struct agx3_ioto_uniform_range ranges[2];
-   unsigned count = 1;
+   unsigned range_count = 1;
    if (store) {
       /* 2587-2610: the PBE (32-byte aligned), the table {pbe, 0} */
       struct hk_native_pbe_descriptor pbe;
@@ -715,42 +918,9 @@ build_tile_program(struct agx_metal_pass *pass, enum agx_bg_eot_op op,
          REFUSE("out of memory");
       ranges[0] = (struct agx3_ioto_uniform_range){0, 4, table};
       ranges[1] = (struct agx3_ioto_uniform_range){4, 4, table + 8};
-      count = 2;
+      range_count = 2;
    }
-
-   size_t capacity; /* 2639-2645 */
-   if (!agx3_g17g_graphics_program_bound(CHIP, ranges, count, &capacity))
-      REFUSE("tile program bound");
-   void *map;
-   const uint64_t program_va =
-      alloc->alloc(alloc->ctx, AGX_METAL_MEM_PROGRAM, capacity, AGX_IOTO_PROGRAM_ALIGNMENT, &map);
-   if (!program_va)
-      REFUSE("out of program memory");
-   const struct agx3_g17p_graphics_program_desc desc = { /* 2646-2658 */
-      .program_va = program_va,
-      .shader_va = shader->ptr + shader->info.main_offset,
-      .shader_binary_size = shader->info.binary_size,
-      .scratch_size = shader->info.scratch_size,
-      .nr_gprs = shader->info.nr_gprs,
-      .compiler_d_valid = shader->info.agx3_staging_known,
-      .compiler_d = (uint32_t)shader->info.agx3_staging_halfs * 2,
-      .fragment = true,
-      .imageblock = {key.tib.sample_size_B, key.tib.nr_samples, key.tib.tile_size},
-      .uniform_ranges = ranges,
-      .uniform_range_count = count,
-   };
-   struct agx3_g17p_graphics_program program;
-   if (!agx3_g17g_tile_program_generate(CHIP, &desc, store, &program) ||
-       program.length > capacity)
-      REFUSE("tile program generate refused");
-   memcpy(map, program.bytes, program.length);
-   *out = (struct tile_program){ /* 2668-2674 */
-      .usc = program_va,
-      .primary_storage_B = desc.scratch_size,
-      .staging_storage_B = desc.compiler_d,
-      .rsrc_spec = store ? 0 : UINT64_C(0xffff800000000040),
-   };
-   return true;
+   return finish_tile_program(pass, shader, &key.tib, ranges, range_count, store, out, why);
 fail:
    return false;
 }
@@ -787,30 +957,49 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
    util_dynarray_init(&pass->scissors, NULL);
    util_dynarray_init(&pass->depth_biases, NULL);
 
-   const struct agx_metal_attachment *colour = &desc->colour;
-   if (!colour->layout)
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {0};
+   unsigned nr_targets = 0;
+   for (unsigned rt = 0; rt < AGX_METAL_MAX_COLOUR_TARGETS; ++rt) {
+      const struct agx_metal_attachment *colour = &desc->colour[rt];
+      if (!colour->layout)
+         continue;
+      if (colour->layout->sample_count_sa != 1)
+         REFUSE("multisampled attachments are not handled yet");
+      formats[rt] = colour->format;
+      nr_targets = rt + 1;
+   }
+   if (!nr_targets)
       REFUSE("a pass without a colour attachment is not handled yet");
-   if (colour->layout->sample_count_sa != 1)
-      REFUSE("multisampled attachments are not handled yet");
    if (desc->depth.layout && desc->depth.format != PIPE_FORMAT_Z32_FLOAT)
       REFUSE("depth formats other than Depth32Float are not handled yet");
    if (!desc->width || !desc->height)
       REFUSE("empty render area");
 
-   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {colour->format};
-   pass->tib = agx_build_tilebuffer_layout_resident(formats, 1, 1, false,
+   /* hk_tilebuffer_layout's M5 branch (hk_cmd_draw.c:3516-3548), checked
+    * against the tile layouts the M5's tile programs take (4695) */
+   pass->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, 1, false,
                                                     AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+   if (agx_tilebuffer_spills(&pass->tib) || !agx_g17p_rt0_tile_layout_supported(&pass->tib))
+      REFUSE("colour attachments outside the M5's tile layouts");
 
    /* the tile programs: hk_begin_rendering (hk_cmd_draw.c:4754-4779),
     * hk_build_bg_eot_program (2737-2797): loadOp CLEAR (and DONT_CARE,
     * 2532-2534) clears, LOAD loads; the end of tile stores (my choice:
     * DONT_CARE stores too, which keeps the contents defined); a partial
     * render reloads what its partial end of tile stored (2741, 2749-2752) */
-   const enum agx_bg_eot_op bg_op =
-      colour->load == AGX_METAL_LOAD ? AGX_BG_LOAD : AGX_BG_CLEAR;
-   if (!build_tile_program(pass, bg_op, &pass->bg, why) ||
-       !build_tile_program(pass, AGX_EOT_STORE, &pass->eot, why) ||
-       !build_tile_program(pass, AGX_BG_LOAD, &pass->partial_bg, why))
+   enum agx_bg_eot_op bg_ops[AGX_MAX_RENDER_TARGETS] = {0};
+   enum agx_bg_eot_op eot_ops[AGX_MAX_RENDER_TARGETS] = {0};
+   enum agx_bg_eot_op reload_ops[AGX_MAX_RENDER_TARGETS] = {0};
+   for (unsigned rt = 0; rt < nr_targets; ++rt) {
+      if (!desc->colour[rt].layout)
+         continue;
+      bg_ops[rt] = desc->colour[rt].load == AGX_METAL_LOAD ? AGX_BG_LOAD : AGX_BG_CLEAR;
+      eot_ops[rt] = AGX_EOT_STORE;
+      reload_ops[rt] = AGX_BG_LOAD;
+   }
+   if (!build_tile_program(pass, bg_ops, false, &pass->bg, why) ||
+       !build_tile_program(pass, eot_ops, true, &pass->eot, why) ||
+       !build_tile_program(pass, reload_ops, false, &pass->partial_bg, why))
       goto fail;
    pass->partial_eot = pass->eot;
 
@@ -1026,8 +1215,13 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
 
    if (pass->failed)
       REFUSE("the pass already failed");
-   if (p->desc.colour_format != pass->desc.colour.format ||
-       (p->desc.depth_format != PIPE_FORMAT_NONE) != (pass->desc.depth.layout != NULL))
+   bool formats_match = (p->desc.depth_format != PIPE_FORMAT_NONE) == (pass->desc.depth.layout != NULL);
+   for (unsigned rt = 0; rt < AGX_METAL_MAX_COLOUR_TARGETS; ++rt) {
+      const enum pipe_format in_pass =
+         pass->desc.colour[rt].layout ? pass->desc.colour[rt].format : PIPE_FORMAT_NONE;
+      formats_match &= p->desc.colour_formats[rt] == in_pass;
+   }
+   if (!formats_match)
       REFUSE("the pipeline's attachment formats differ from the pass's");
    if (d->index_size && d->index_size != 2 && d->index_size != 4)
       REFUSE("index size");
@@ -1109,12 +1303,23 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
       alloc_upload(alloc, AGX_METAL_MEM_DATA, &d->fs_table, 8, 8);
    vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){vs->table_uniform, 4, vs_table_ptr};
    fs_ranges[fs_count++] = (struct agx3_ioto_uniform_range){fs->table_uniform, 4, fs_table_ptr};
+   if (p->uses_blend_constant) {
+      /* hk_cmd_buffer.c:2778-2794, hk_agx3_g17p_fragment_blend_constants_range */
+      fs_ranges[fs_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = p->blend_constant_base,
+         .size_halfs = 8,
+         .address = alloc_upload(alloc, AGX_METAL_MEM_DATA, d->blend_constant,
+                                 sizeof(d->blend_constant), 4),
+      };
+   }
    for (unsigned i = 0; i < vs_count; ++i) {
       if (!vs_ranges[i].address)
          REFUSE("out of memory");
    }
-   if (!fs_table_ptr)
-      REFUSE("out of memory");
+   for (unsigned i = 0; i < fs_count; ++i) {
+      if (!fs_ranges[i].address)
+         REFUSE("out of memory");
+   }
 
    uint64_t vertex_program, fragment_program;
    if (!build_graphics_program(pass, &p->linked_vs, vs, p->vs_code->va->addr, false, &p->tib,

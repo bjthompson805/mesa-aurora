@@ -752,6 +752,7 @@ namespace IndiumAgx {
       Indium::CullMode _cull = Indium::CullMode::None;
       Indium::Winding _winding = Indium::Winding::Clockwise;
       Indium::TriangleFillMode _fill = Indium::TriangleFillMode::Fill;
+      float _blendColor[4] = {0, 0, 0, 0}; /* Metal's default */
       std::shared_ptr<DepthStencilState> _depthStencil;
    };
 };
