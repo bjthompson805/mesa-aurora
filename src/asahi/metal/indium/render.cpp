@@ -669,10 +669,17 @@ void RenderCommandEncoder::useResources(const std::vector<std::shared_ptr<Indium
    for (const auto &r : resources)
       _retained.push_back(r);
 }
-void RenderCommandEncoder::useHeap(const std::shared_ptr<Indium::Heap> &) { INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::useHeap"); }
-void RenderCommandEncoder::useHeap(const std::shared_ptr<Indium::Heap> &, Indium::RenderStages) { INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::useHeap"); }
-void RenderCommandEncoder::useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &) { INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::useHeaps"); }
-void RenderCommandEncoder::useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &, Indium::RenderStages) { INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::useHeaps"); }
+/* a heap's resources are resident too: only its lifetime to keep */
+void RenderCommandEncoder::useHeap(const std::shared_ptr<Indium::Heap> &heap) {
+   if (heap)
+      _retained.push_back(heap);
+}
+void RenderCommandEncoder::useHeap(const std::shared_ptr<Indium::Heap> &heap, Indium::RenderStages) { useHeap(heap); }
+void RenderCommandEncoder::useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &heaps) {
+   for (const auto &heap : heaps)
+      useHeap(heap);
+}
+void RenderCommandEncoder::useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &heaps, Indium::RenderStages) { useHeaps(heaps); }
 void RenderCommandEncoder::memoryBarrier(Indium::BarrierScope, Indium::RenderStages, Indium::RenderStages) {
    INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::memoryBarrier");
 }

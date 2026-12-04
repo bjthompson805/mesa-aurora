@@ -152,7 +152,7 @@ std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescrip
    return createTexture(descriptor, false);
 }
 
-std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &descriptor, bool shareable) {
+struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &descriptor) {
    if (!_textureHeap.valid() || !_samplerHeap.valid()) {
       INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture without the texture heap");
       return nullptr;
@@ -222,6 +222,22 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
          refuseFormat(descriptor.pixelFormat, why);
       return nullptr;
    }
+   return image;
+}
+
+std::shared_ptr<Texture> Device::textureIn(const Indium::TextureDescriptor &descriptor,
+                                           struct agx_metal_image *image,
+                                           std::unique_ptr<GpuMemory> memory) {
+   auto texture = std::make_shared<Texture>(shared_from_this(), descriptor, image, std::move(memory));
+   if (!texture->init())
+      return nullptr;
+   return texture;
+}
+
+std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &descriptor, bool shareable) {
+   struct agx_metal_image *image = textureImage(descriptor);
+   if (!image)
+      return nullptr;
 
    /* the memory as a buffer's (newBuffer): write-back unless write-combining
     * is asked for, mapped whatever the storage mode. Shareable memory (a
@@ -240,10 +256,7 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
       agx_metal_image_free(image);
       return nullptr;
    }
-   auto texture = std::make_shared<Texture>(shared_from_this(), descriptor, image, std::move(memory));
-   if (!texture->init())
-      return nullptr;
-   return texture;
+   return textureIn(descriptor, image, std::move(memory));
 }
 
 Texture::Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor &descriptor,
@@ -251,14 +264,22 @@ Texture::Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor
    : _device(std::move(device)), _descriptor(descriptor), _image(image), _memory(std::move(memory)),
      _storageMode(storageModeOf(descriptor.resourceOptions)),
      _hazardTrackingMode(hazardTrackingModeOf(descriptor.resourceOptions)) {
-   _device->allocated(_memory->size());
+   /* a heap's range is counted with the heap */
+   if (!_memory->heap())
+      _device->allocated(_memory->size());
 }
+
+std::shared_ptr<Indium::Heap> Texture::heap() { return _memory->heap(); }
+size_t Texture::heapOffset() { return _memory->heapOffset(); }
+void Texture::makeAliasable() { _memory->makeAliasable(); }
+bool Texture::isAliasable() { return _memory->isAliasable(); }
 
 Texture::~Texture() {
    if (_hasHeapIndex)
       _device->removeTexture(_heapIndex);
    agx_metal_image_free(_image);
-   _device->released(_memory->size());
+   if (!_memory->heap())
+      _device->released(_memory->size());
 }
 
 bool Texture::init() {

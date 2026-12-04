@@ -34,6 +34,7 @@ using namespace IndiumAgx;
 CommandQueue::CommandQueue(std::shared_ptr<Device> device, uint32_t queueId)
    : _device(std::move(device)), _queueId(queueId), _worker(std::make_shared<Worker>()) {
    _thread = std::thread(run, _worker);
+   _submitter = std::thread(runSubmitter, _worker);
 }
 
 CommandQueue::~CommandQueue() {
@@ -42,15 +43,44 @@ CommandQueue::~CommandQueue() {
       _worker->stop = true;
    }
    _worker->condition.notify_all();
-   /* Command buffers hold their queue, so this runs once the handler thread
-    * has none left -- possibly on that thread, releasing the last one. */
-   if (_thread.joinable()) {
-      if (_thread.get_id() == std::this_thread::get_id())
-         _thread.detach();
-      else
-         _thread.join();
+   _worker->deferredCondition.notify_all();
+   /* Command buffers hold their queue, so this runs once the handler and
+    * submitter threads have none left -- possibly on one of them, releasing
+    * the last one. */
+   for (std::thread *t : {&_thread, &_submitter}) {
+      if (t->joinable()) {
+         if (t->get_id() == std::this_thread::get_id())
+            t->detach();
+         else
+            t->join();
+      }
    }
    agx_metal_queue_destroy(_device->agx(), _queueId);
+}
+
+/* Submits the deferred command buffers in order (submit() may wait for an
+ * event, or for the GPU before signalling one), then hands each to the
+ * handler thread. */
+void CommandQueue::runSubmitter(std::shared_ptr<Worker> worker) {
+   for (;;) {
+      std::shared_ptr<CommandBuffer> buffer;
+      {
+         std::unique_lock<std::mutex> lock(worker->mutex);
+         worker->deferredCondition.wait(lock, [&] { return worker->stop || !worker->deferred.empty(); });
+         if (worker->deferred.empty())
+            return;
+         buffer = std::move(worker->deferred.front());
+         worker->deferred.pop_front();
+         worker->submitting = true;
+      }
+      buffer->submit();
+      {
+         std::lock_guard<std::mutex> lock(worker->mutex);
+         worker->pending.push_back(std::move(buffer));
+         worker->submitting = false;
+      }
+      worker->condition.notify_all();
+   }
 }
 
 void CommandQueue::run(std::shared_ptr<Worker> worker) {
@@ -93,6 +123,16 @@ void CommandQueue::submitReady(std::unique_lock<std::mutex> &) {
    while (!_enqueued.empty() && _enqueued.front()->committed()) {
       auto buffer = std::move(_enqueued.front());
       _enqueued.pop_front();
+      {
+         /* to the submitter when it has events, or while the submitter has
+          * one before it (only this, under _orderMutex, gives it work) */
+         std::lock_guard<std::mutex> lock(_worker->mutex);
+         if (buffer->hasEvents() || _worker->submitting || !_worker->deferred.empty()) {
+            _worker->deferred.push_back(std::move(buffer));
+            _worker->deferredCondition.notify_all();
+            continue;
+         }
+      }
       buffer->submit();
       {
          std::lock_guard<std::mutex> lock(_worker->mutex);
@@ -163,12 +203,44 @@ std::shared_ptr<Indium::ComputeCommandEncoder> CommandBuffer::computeCommandEnco
    return encoder;
 }
 
-void CommandBuffer::encodeSignalEvent(const std::shared_ptr<Indium::Event> &, uint64_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("CommandBuffer::encodeSignalEvent");
+/* between the encoders: the work encoded before a signal is done before the
+ * event takes the value; the work encoded after a wait is submitted once it
+ * has it (submit()) */
+void CommandBuffer::encodeSignalEvent(const std::shared_ptr<Indium::Event> &event, uint64_t value) {
+   auto e = std::dynamic_pointer_cast<Event>(event);
+   if (!e || _committed) {
+      log("encodeSignalEvent: not an event of this device, or the command buffer is committed");
+      return;
+   }
+   endActiveEncoder();
+   _events.push_back({_streams.size(), true, std::move(e), value});
 }
 
-void CommandBuffer::encodeWaitForEvent(const std::shared_ptr<Indium::Event> &, uint64_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("CommandBuffer::encodeWaitForEvent");
+void CommandBuffer::encodeWaitForEvent(const std::shared_ptr<Indium::Event> &event, uint64_t value) {
+   auto e = std::dynamic_pointer_cast<Event>(event);
+   if (!e || _committed) {
+      log("encodeWaitForEvent: not an event of this device, or the command buffer is committed");
+      return;
+   }
+   endActiveEncoder();
+   _events.push_back({_streams.size(), false, std::move(e), value});
+}
+
+std::shared_ptr<Indium::Device> Event::device() { return _device; }
+
+void Event::signal(uint64_t value) {
+   {
+      std::lock_guard<std::mutex> lock(_mutex);
+      if (value <= _value)
+         return; /* the value only goes up (event.hpp) */
+      _value = value;
+   }
+   _condition.notify_all();
+}
+
+void Event::wait(uint64_t value) {
+   std::unique_lock<std::mutex> lock(_mutex);
+   _condition.wait(lock, [&] { return _value >= value; });
 }
 
 void CommandBuffer::enqueue() {
@@ -277,11 +349,12 @@ bool CommandBuffer::markEnqueued() {
    return !_enqueued.exchange(true);
 }
 
-void CommandBuffer::submit() {
+bool CommandBuffer::submitStreams(size_t first, size_t end) {
    /* the encoders' work in encoding order, compute streams and render
     * passes, each after the earlier ones (agx_metal_submit_commands) */
    std::vector<struct agx_metal_command> commands;
-   for (const auto &s : _streams) {
+   for (size_t i = first; i < end; i++) {
+      const auto &s = _streams[i];
       if (s->render) {
          commands.push_back(s->command);
       } else {
@@ -293,20 +366,53 @@ void CommandBuffer::submit() {
          commands.push_back(c);
       }
    }
-   if (!commands.empty()) {
-      int err = agx_metal_syncobj_create(_device->agx(), &_syncobj);
-      if (!err)
-         err = -agx_metal_submit_commands(_device->agx(), _queue->queueId(), commands.data(),
-                                          unsigned(commands.size()), _syncobj);
-      if (err) {
-         /* Indium has no error status: say so, and complete the command
-          * buffer without its work so nothing waits forever */
-         log("submitting a command buffer failed: %s; its work is dropped", strerror(err));
-         if (_syncobj)
-            agx_metal_syncobj_destroy(_device->agx(), _syncobj);
-         _syncobj = 0;
+   if (commands.empty())
+      return true;
+   uint32_t syncobj = 0;
+   int err = agx_metal_syncobj_create(_device->agx(), &syncobj);
+   if (!err)
+      err = -agx_metal_submit_commands(_device->agx(), _queue->queueId(), commands.data(),
+                                       unsigned(commands.size()), syncobj);
+   if (err) {
+      /* Indium has no error status: say so, and complete the command
+       * buffer without its work so nothing waits forever */
+      log("submitting a command buffer failed: %s; its work is dropped", strerror(err));
+      if (syncobj)
+         agx_metal_syncobj_destroy(_device->agx(), syncobj);
+      return false;
+   }
+   /* the queue runs its submissions in order: the last one's syncobj says
+    * when all of them are done */
+   if (_syncobj)
+      agx_metal_syncobj_destroy(_device->agx(), _syncobj);
+   _syncobj = syncobj;
+   return true;
+}
+
+void CommandBuffer::submit() {
+   /* the work between the event points, each part submitted once the waits
+    * before it are satisfied; a signal once the GPU has done all the work
+    * before it (this thread is the queue's submitter then) */
+   size_t first = 0;
+   bool ok = true;
+   for (const auto &point : _events) {
+      if (ok)
+         ok = submitStreams(first, point.at);
+      first = point.at;
+      if (point.signal) {
+         if (_syncobj) {
+            const int err = agx_metal_syncobj_wait(_device->agx(), _syncobj, INT64_MAX);
+            if (err)
+               log("waiting for a command buffer's work before an event signal failed: %s",
+                   strerror(err));
+         }
+         point.event->signal(point.value);
+      } else {
+         point.event->wait(point.value);
       }
    }
+   if (ok)
+      submitStreams(first, _streams.size());
    {
       std::lock_guard<std::mutex> lock(_mutex);
       _scheduled = true;
@@ -702,12 +808,15 @@ void ComputeCommandEncoder::useResources(const std::vector<std::shared_ptr<Indiu
       useResource(resource, usage);
 }
 
-void ComputeCommandEncoder::useHeap(const std::shared_ptr<Indium::Heap> &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::useHeap");
+/* as useResource: a heap's resources are resident, only its lifetime to keep */
+void ComputeCommandEncoder::useHeap(const std::shared_ptr<Indium::Heap> &heap) {
+   if (heap)
+      _retained.push_back(heap);
 }
 
-void ComputeCommandEncoder::useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::useHeaps");
+void ComputeCommandEncoder::useHeaps(const std::vector<std::shared_ptr<Indium::Heap>> &heaps) {
+   for (const auto &heap : heaps)
+      useHeap(heap);
 }
 
 void ComputeCommandEncoder::memoryBarrier(Indium::BarrierScope) {

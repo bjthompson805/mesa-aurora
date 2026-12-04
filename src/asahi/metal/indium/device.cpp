@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <unistd.h>
 
 using namespace IndiumAgx;
 
@@ -26,13 +27,41 @@ GpuMemory::GpuMemory(std::shared_ptr<Device> device, size_t size, unsigned align
       _bo = {};
 }
 
+GpuMemory::GpuMemory(std::shared_ptr<Heap> heap, size_t offset, size_t size)
+   : _bo(), _heap(std::move(heap)), _offset(offset) {
+   const GpuMemory &memory = _heap->memory();
+   _bo.bo = memory._bo.bo;
+   _bo.map = static_cast<uint8_t *>(memory.map()) + offset;
+   _bo.va = memory.va() + offset;
+   _bo.size = size;
+   _aliasable = _heap->type() == Indium::HeapType::Placement;
+}
+
 GpuMemory::~GpuMemory() {
-   if (_bo.bo)
+   if (_heap) {
+      if (!_aliasable)
+         _heap->release(_offset);
+   } else if (_bo.bo) {
       agx_metal_bo_free(_device->agx(), &_bo);
+   }
 }
 
 int GpuMemory::exportFd() const {
+   if (_heap)
+      return -1; /* a range of a heap: not exportable alone */
    return agx_metal_bo_export(_device->agx(), &_bo);
+}
+
+/* A placement heap's resources always alias; an automatic heap's from
+ * makeAliasable on, when the heap takes the range back. Anything else
+ * ignores it (resource.hpp). */
+bool GpuMemory::isAliasable() const { return _aliasable; }
+
+void GpuMemory::makeAliasable() {
+   if (_heap && !_aliasable) {
+      _aliasable = true;
+      _heap->release(_offset);
+   }
 }
 
 /* -- the device ----------------------------------------------------------- */
@@ -338,19 +367,218 @@ std::shared_ptr<Indium::Library> Device::newLibrary(const void *, size_t, const 
 
 /* Device::newTexture and Device::newSamplerState: texture.cpp */
 
-std::shared_ptr<Indium::Heap> Device::newHeap(const Indium::HeapDescriptor &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::newHeap");
-   return nullptr;
+/* -- heaps ----------------------------------------------------------------- */
+
+/* One BO of the descriptor's size rounded up to whole pages, at the larger
+ * of a page and a texture's alignment; write-back unless write-combining is
+ * asked for, as buffers. Shared and private heaps (all memory is the
+ * system's), automatic and placement. */
+std::shared_ptr<Indium::Heap> Device::newHeap(const Indium::HeapDescriptor &descriptor) {
+   if (descriptor.type != Indium::HeapType::Automatic && descriptor.type != Indium::HeapType::Placement) {
+      log("newHeap: a sparse heap is not handled");
+      return nullptr;
+   }
+   if (descriptor.storageMode != Indium::StorageMode::Shared &&
+       descriptor.storageMode != Indium::StorageMode::Private) {
+      log("newHeap: storage mode %zu: only shared and private heaps", size_t(descriptor.storageMode));
+      return nullptr;
+   }
+   const size_t page = size_t(sysconf(_SC_PAGESIZE));
+   const size_t align = std::max<size_t>(page, agx_metal_image_alignment());
+   if (!descriptor.size || descriptor.size > maxBufferLength()) {
+      log("newHeap: %zu bytes", descriptor.size);
+      return nullptr;
+   }
+   const size_t size = (descriptor.size + page - 1) / page * page;
+   const bool writeCombined = descriptor.cpuCacheMode == Indium::CPUCacheMode::WriteCombined;
+   auto memory = std::make_unique<GpuMemory>(shared_from_this(), size, unsigned(align),
+                                             writeCombined ? 0 : AGX_METAL_BO_CACHED, "Metal heap");
+   if (!memory->valid()) {
+      log("newHeap: allocating %zu bytes failed", size);
+      return nullptr;
+   }
+   return std::make_shared<Heap>(shared_from_this(), descriptor, std::move(memory));
 }
 
-Indium::SizeAndAlign Device::heapBufferSizeAndAlign(size_t, Indium::ResourceOptions) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::heapBufferSizeAndAlign (heaps)");
-   return {};
+/* my choice: a buffer takes its length in whole 64-byte units at 64 bytes,
+ * newBuffer's BO alignment */
+Indium::SizeAndAlign Device::heapBufferSizeAndAlign(size_t length, Indium::ResourceOptions) {
+   return {(std::max<size_t>(length, 1) + heapBufferAlign - 1) / heapBufferAlign * heapBufferAlign,
+           heapBufferAlign};
 }
 
-Indium::SizeAndAlign Device::heapTextureSizeAndAlign(const Indium::TextureDescriptor &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::heapTextureSizeAndAlign (heaps)");
-   return {};
+/* the texture's layout (agx_metal_image_size), rounded to its alignment */
+Indium::SizeAndAlign Device::heapTextureSizeAndAlign(const Indium::TextureDescriptor &descriptor) {
+   struct agx_metal_image *image = textureImage(descriptor);
+   if (!image)
+      return {};
+   const size_t align = agx_metal_image_alignment();
+   const size_t size = (size_t(agx_metal_image_size(image)) + align - 1) / align * align;
+   agx_metal_image_free(image);
+   return {size, align};
+}
+
+Heap::Heap(std::shared_ptr<Device> device, const Indium::HeapDescriptor &descriptor,
+           std::unique_ptr<GpuMemory> memory)
+   : _device(std::move(device)), _descriptor(descriptor), _memory(std::move(memory)) {
+   _device->allocated(_memory->size());
+}
+
+Heap::~Heap() { _device->released(_memory->size()); }
+std::shared_ptr<Indium::Device> Heap::device() { return _device; }
+Indium::HeapType Heap::type() const { return _descriptor.type; }
+Indium::StorageMode Heap::storageMode() const { return _descriptor.storageMode; }
+Indium::CPUCacheMode Heap::cpuCacheMode() const { return _descriptor.cpuCacheMode; }
+size_t Heap::size() const { return _memory->size(); }
+size_t Heap::currentAllocatedSize() const { return _memory->size(); }
+
+/* a descriptor's Default is reported as Untracked (heap.hpp) */
+Indium::HazardTrackingMode Heap::hazardTrackingMode() const {
+   return _descriptor.hazardTrackingMode == Indium::HazardTrackingMode::HazardTrackingModeTracked
+             ? Indium::HazardTrackingMode::HazardTrackingModeTracked
+             : Indium::HazardTrackingMode::HazardTrackingModeUntracked;
+}
+
+size_t Heap::usedSize() const {
+   std::lock_guard<std::mutex> lock(_mutex);
+   return _usedSize;
+}
+
+size_t Heap::maxAvailableSize(size_t alignment) const {
+   if (_descriptor.type != Indium::HeapType::Automatic)
+      return 0;
+   alignment = std::max<size_t>(alignment, 1);
+   std::lock_guard<std::mutex> lock(_mutex);
+   size_t best = 0, cursor = 0;
+   const auto gap = [&](size_t end) {
+      const size_t start = (cursor + alignment - 1) / alignment * alignment;
+      if (start < end)
+         best = std::max(best, end - start);
+   };
+   for (const auto &used : _used) {
+      gap(used.first);
+      cursor = used.first + used.second;
+   }
+   gap(_memory->size());
+   return best;
+}
+
+std::unique_ptr<GpuMemory> Heap::place(size_t size, size_t align, size_t offset, const char *method) {
+   const size_t heapSize = _memory->size();
+   if (_descriptor.type == Indium::HeapType::Placement) {
+      if (offset % align || offset > heapSize || size > heapSize - offset) {
+         log("%s: offset %zu (alignment %zu) and %zu bytes do not fit the %zu-byte heap", method,
+             offset, align, size, heapSize);
+         return nullptr;
+      }
+      return std::make_unique<GpuMemory>(shared_from_this(), offset, size);
+   }
+   /* first fit (my choice) */
+   std::lock_guard<std::mutex> lock(_mutex);
+   size_t cursor = 0;
+   bool found = false;
+   for (const auto &used : _used) {
+      const size_t start = (cursor + align - 1) / align * align;
+      if (start <= used.first && used.first - start >= size) {
+         cursor = start;
+         found = true;
+         break;
+      }
+      cursor = used.first + used.second;
+   }
+   if (!found) {
+      cursor = (cursor + align - 1) / align * align;
+      if (cursor > heapSize || size > heapSize - cursor)
+         return nullptr; /* no room: nil, as Metal */
+   }
+   _used[cursor] = size;
+   _usedSize += size;
+   return std::make_unique<GpuMemory>(shared_from_this(), cursor, size);
+}
+
+void Heap::release(size_t offset) {
+   if (_descriptor.type != Indium::HeapType::Automatic)
+      return;
+   std::lock_guard<std::mutex> lock(_mutex);
+   auto it = _used.find(offset);
+   if (it == _used.end())
+      return;
+   _usedSize -= it->second;
+   _used.erase(it);
+}
+
+/* the options must have the heap's storage and CPU cache modes (heap.hpp) */
+bool Heap::optionsMatch(Indium::ResourceOptions options, const char *method) const {
+   if (storageModeOf(options) != _descriptor.storageMode || cpuCacheModeOf(options) != _descriptor.cpuCacheMode) {
+      log("%s: storage mode %zu, CPU cache mode %zu; the heap's are %zu, %zu", method,
+          size_t(storageModeOf(options)), size_t(cpuCacheModeOf(options)),
+          size_t(_descriptor.storageMode), size_t(_descriptor.cpuCacheMode));
+      return false;
+   }
+   return true;
+}
+
+Indium::ResourceOptions Heap::resourceOptions(Indium::ResourceOptions options) const {
+   const size_t mode = size_t(hazardTrackingMode());
+   return static_cast<Indium::ResourceOptions>((size_t(options) & ~(size_t(0x3) << 8)) | (mode << 8));
+}
+
+std::shared_ptr<Indium::Buffer> Heap::buffer(size_t length, Indium::ResourceOptions options,
+                                             size_t offset, bool placed) {
+   const char *method = placed ? "MTLHeap newBuffer (offset)" : "MTLHeap newBuffer";
+   if (!length || placed != (_descriptor.type == Indium::HeapType::Placement) ||
+       !optionsMatch(options, method)) {
+      if (!length || placed != (_descriptor.type == Indium::HeapType::Placement))
+         log("%s: a buffer of %zu bytes from a%s heap", method, length,
+             _descriptor.type == Indium::HeapType::Placement ? " placement" : "n automatic");
+      return nullptr;
+   }
+   const auto sa = _device->heapBufferSizeAndAlign(length, options);
+   auto memory = place(sa.size, sa.align, offset, method);
+   if (!memory)
+      return nullptr;
+   return std::make_shared<Buffer>(_device, std::move(memory), length, resourceOptions(options));
+}
+
+std::shared_ptr<Indium::Texture> Heap::texture(const Indium::TextureDescriptor &descriptor,
+                                               size_t offset, bool placed) {
+   const char *method = placed ? "MTLHeap newTexture (offset)" : "MTLHeap newTexture";
+   if (placed != (_descriptor.type == Indium::HeapType::Placement) ||
+       !optionsMatch(descriptor.resourceOptions, method)) {
+      if (placed != (_descriptor.type == Indium::HeapType::Placement))
+         log("%s: from a%s heap", method,
+             _descriptor.type == Indium::HeapType::Placement ? " placement" : "n automatic");
+      return nullptr;
+   }
+   struct agx_metal_image *image = _device->textureImage(descriptor);
+   if (!image)
+      return nullptr;
+   const size_t align = agx_metal_image_alignment();
+   const size_t size = (size_t(agx_metal_image_size(image)) + align - 1) / align * align;
+   auto memory = place(size, align, offset, method);
+   if (!memory) {
+      agx_metal_image_free(image);
+      return nullptr;
+   }
+   Indium::TextureDescriptor d = descriptor;
+   d.resourceOptions = resourceOptions(descriptor.resourceOptions);
+   return _device->textureIn(d, image, std::move(memory));
+}
+
+std::shared_ptr<Indium::Buffer> Heap::newBuffer(size_t length, Indium::ResourceOptions options) {
+   return buffer(length, options, 0, false);
+}
+
+std::shared_ptr<Indium::Texture> Heap::newTexture(const Indium::TextureDescriptor &descriptor) {
+   return texture(descriptor, 0, false);
+}
+
+std::shared_ptr<Indium::Buffer> Heap::newBuffer(size_t length, Indium::ResourceOptions options, size_t offset) {
+   return buffer(length, options, offset, true);
+}
+
+std::shared_ptr<Indium::Texture> Heap::newTexture(const Indium::TextureDescriptor &descriptor, size_t offset) {
+   return texture(descriptor, offset, true);
 }
 
 bool Device::supportsDMABufImport() const {
@@ -378,8 +606,7 @@ std::shared_ptr<Indium::DepthStencilState> Device::newDepthStencilState(const In
 }
 
 std::shared_ptr<Indium::Event> Device::newEvent() {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::newEvent");
-   return nullptr;
+   return std::make_shared<Event>(shared_from_this());
 }
 
 std::shared_ptr<Indium::SharedEvent> Device::newSharedEvent() {
@@ -569,12 +796,20 @@ Buffer::Buffer(std::shared_ptr<Device> device, std::unique_ptr<GpuMemory> memory
                Indium::ResourceOptions options)
    : _device(std::move(device)), _memory(std::move(memory)), _length(length),
      _storageMode(storageModeOf(options)), _hazardTrackingMode(hazardTrackingModeOf(options)) {
-   _device->allocated(_memory->size());
+   /* a heap's range is counted with the heap */
+   if (!_memory->heap())
+      _device->allocated(_memory->size());
 }
 
 Buffer::~Buffer() {
-   _device->released(_memory->size());
+   if (!_memory->heap())
+      _device->released(_memory->size());
 }
+
+std::shared_ptr<Indium::Heap> Buffer::heap() { return _memory->heap(); }
+size_t Buffer::heapOffset() { return _memory->heapOffset(); }
+void Buffer::makeAliasable() { _memory->makeAliasable(); }
+bool Buffer::isAliasable() { return _memory->isAliasable(); }
 
 std::shared_ptr<Indium::Device> Buffer::device() { return _device; }
 size_t Buffer::length() const { return _length; }

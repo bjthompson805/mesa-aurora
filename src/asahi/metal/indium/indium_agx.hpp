@@ -61,16 +61,25 @@ namespace IndiumAgx {
                 : mode;
    }
 
+   inline Indium::CPUCacheMode cpuCacheModeOf(Indium::ResourceOptions options) {
+      return static_cast<Indium::CPUCacheMode>(static_cast<size_t>(options) & 0xf);
+   }
+
    class Device;
    class CommandQueue;
    class CommandBuffer;
    class Texture;
+   class Heap;
 
-   /* A BO the GPU may use until the command buffer that holds it completes. */
+   /* A BO the GPU may use until the command buffer that holds it completes;
+    * or a range of a heap's BO (the second constructor), which keeps the
+    * heap alive and gives an automatic heap its range back when destroyed
+    * or made aliasable. */
    class GpuMemory {
    public:
       GpuMemory(std::shared_ptr<Device> device, size_t size, unsigned align,
                 unsigned flags, const char *label);
+      GpuMemory(std::shared_ptr<Heap> heap, size_t offset, size_t size);
       ~GpuMemory();
       GpuMemory(const GpuMemory &) = delete;
       GpuMemory &operator=(const GpuMemory &) = delete;
@@ -81,9 +90,18 @@ namespace IndiumAgx {
       size_t size() const { return _bo.size; }
       int exportFd() const;
 
+      /* the heap the range is of (null for a BO of its own), the offset */
+      const std::shared_ptr<Heap> &heap() const { return _heap; }
+      size_t heapOffset() const { return _offset; }
+      bool isAliasable() const;
+      void makeAliasable();
+
    private:
       std::shared_ptr<Device> _device;
       struct agx_metal_bo _bo;
+      std::shared_ptr<Heap> _heap;
+      size_t _offset = 0;
+      bool _aliasable = false;
    };
 
    /* A device-wide descriptor heap the GPU indexes, Honeykrisp's
@@ -172,6 +190,16 @@ namespace IndiumAgx {
       /* newTexture, in memory that can be exported as a dma-buf when
        * SHAREABLE (a layer's images, kit.cpp) */
       std::shared_ptr<Texture> createTexture(const Indium::TextureDescriptor &descriptor, bool shareable);
+      /* the layout of a texture like DESCRIPTOR, checked as newTexture
+       * checks it (logged when refused), or null; agx_metal_image_free it */
+      struct agx_metal_image *textureImage(const Indium::TextureDescriptor &descriptor);
+      /* a texture of IMAGE (taken over) in MEMORY, or null */
+      std::shared_ptr<Texture> textureIn(const Indium::TextureDescriptor &descriptor,
+                                         struct agx_metal_image *image,
+                                         std::unique_ptr<GpuMemory> memory);
+      /* the bytes and alignment a buffer takes in a heap (newBuffer's BO
+       * alignment) */
+      static constexpr size_t heapBufferAlign = 64;
       std::shared_ptr<Indium::Heap> newHeap(const Indium::HeapDescriptor &descriptor) override;
       Indium::SizeAndAlign heapBufferSizeAndAlign(size_t length, Indium::ResourceOptions options) override;
       Indium::SizeAndAlign heapTextureSizeAndAlign(const Indium::TextureDescriptor &descriptor) override;
@@ -232,6 +260,10 @@ namespace IndiumAgx {
       std::shared_ptr<Indium::Device> device() override;
       size_t allocatedSize() override;
       Indium::HazardTrackingMode hazardTrackingMode() const override;
+      std::shared_ptr<Indium::Heap> heap() override;
+      size_t heapOffset() override;
+      void makeAliasable() override;
+      bool isAliasable() override;
 
       Indium::TextureType textureType() const override;
       Indium::PixelFormat pixelFormat() const override;
@@ -314,6 +346,10 @@ namespace IndiumAgx {
       std::shared_ptr<Indium::Texture> newTexture(const Indium::TextureDescriptor &descriptor, size_t offset, size_t bytesPerRow) override;
       size_t allocatedSize() override;
       Indium::HazardTrackingMode hazardTrackingMode() const override;
+      std::shared_ptr<Indium::Heap> heap() override;
+      size_t heapOffset() override;
+      void makeAliasable() override;
+      bool isAliasable() override;
 
       /* the CPU mapping, whatever the storage mode */
       void *mapping() const { return _memory->map(); }
@@ -325,6 +361,51 @@ namespace IndiumAgx {
       size_t _length;
       Indium::StorageMode _storageMode;
       Indium::HazardTrackingMode _hazardTrackingMode;
+   };
+
+   /* One BO that buffers and textures are made from: automatic (the heap
+    * places them, first fit) or placement (the caller does). Resources hold
+    * a GpuMemory range of it. */
+   class Heap : public Indium::Heap, public std::enable_shared_from_this<Heap> {
+   public:
+      Heap(std::shared_ptr<Device> device, const Indium::HeapDescriptor &descriptor,
+           std::unique_ptr<GpuMemory> memory);
+      ~Heap() override;
+
+      std::shared_ptr<Indium::Device> device() override;
+      Indium::HeapType type() const override;
+      Indium::StorageMode storageMode() const override;
+      Indium::CPUCacheMode cpuCacheMode() const override;
+      Indium::HazardTrackingMode hazardTrackingMode() const override;
+      size_t size() const override;
+      size_t usedSize() const override;
+      size_t currentAllocatedSize() const override;
+      size_t maxAvailableSize(size_t alignment) const override;
+      std::shared_ptr<Indium::Buffer> newBuffer(size_t length, Indium::ResourceOptions options) override;
+      std::shared_ptr<Indium::Texture> newTexture(const Indium::TextureDescriptor &descriptor) override;
+      std::shared_ptr<Indium::Buffer> newBuffer(size_t length, Indium::ResourceOptions options, size_t offset) override;
+      std::shared_ptr<Indium::Texture> newTexture(const Indium::TextureDescriptor &descriptor, size_t offset) override;
+
+      const GpuMemory &memory() const { return *_memory; }
+      /* gives an automatic heap's range at OFFSET back (GpuMemory) */
+      void release(size_t offset);
+
+   private:
+      /* a range of SIZE: at ALIGN where it fits (automatic), or at OFFSET
+       * (placement); null when it cannot be had */
+      std::unique_ptr<GpuMemory> place(size_t size, size_t align, size_t offset, const char *method);
+      bool optionsMatch(Indium::ResourceOptions options, const char *method) const;
+      /* OPTIONS with the heap's hazard tracking mode, which its resources have */
+      Indium::ResourceOptions resourceOptions(Indium::ResourceOptions options) const;
+      std::shared_ptr<Indium::Buffer> buffer(size_t length, Indium::ResourceOptions options, size_t offset, bool placed);
+      std::shared_ptr<Indium::Texture> texture(const Indium::TextureDescriptor &descriptor, size_t offset, bool placed);
+
+      std::shared_ptr<Device> _device;
+      Indium::HeapDescriptor _descriptor;
+      std::unique_ptr<GpuMemory> _memory;
+      mutable std::mutex _mutex;
+      std::map<size_t, size_t> _used; /* automatic: offset -> size */
+      size_t _usedSize = 0;
    };
 
    /* Commands a kernel encodes (render_command): agx_metal_icb_command_size()
@@ -507,8 +588,15 @@ namespace IndiumAgx {
          std::condition_variable condition;
          std::deque<std::shared_ptr<CommandBuffer>> pending;
          bool stop = false;
+         /* the submitter: a command buffer that waits for or signals an
+          * event is submitted from here (it may block), and every one
+          * after it on the queue while any is (submission order) */
+         std::deque<std::shared_ptr<CommandBuffer>> deferred;
+         bool submitting = false;
+         std::condition_variable deferredCondition;
       };
       static void run(std::shared_ptr<Worker> worker);
+      static void runSubmitter(std::shared_ptr<Worker> worker);
       void submitReady(std::unique_lock<std::mutex> &lock);
 
       std::shared_ptr<Device> _device;
@@ -517,7 +605,24 @@ namespace IndiumAgx {
       std::mutex _orderMutex;
       std::deque<std::shared_ptr<CommandBuffer>> _enqueued;
       std::shared_ptr<Worker> _worker;
-      std::thread _thread;
+      std::thread _thread, _submitter;
+   };
+
+   /* MTLEvent: a value command buffers raise when the work before the
+    * signal is done and wait for before the work after the wait is
+    * submitted (CommandBuffer::submit), on the CPU */
+   class Event : public Indium::Event {
+   public:
+      explicit Event(std::shared_ptr<Device> device) : _device(std::move(device)) {}
+      std::shared_ptr<Indium::Device> device() override;
+      void signal(uint64_t value);
+      void wait(uint64_t value);
+
+   private:
+      std::shared_ptr<Device> _device;
+      std::mutex _mutex;
+      std::condition_variable _condition;
+      uint64_t _value = 0;
    };
 
    class ComputeCommandEncoder;
@@ -554,12 +659,28 @@ namespace IndiumAgx {
       /* from the queue */
       bool markEnqueued();
       bool committed() const { return _committed.load(); }
+      /* whether it signals or waits for an event: submitted by the queue's
+       * submitter thread, as submit() may then block */
+      bool hasEvents() const { return !_events.empty(); }
       void submit();
       void complete();
 
    private:
       void endActiveEncoder();
       void runHandlers(std::vector<Handler> &handlers);
+      /* streams [FIRST, END) in one submission; its syncobj replaces
+       * _syncobj (the queue runs them in order). False when it failed. */
+      bool submitStreams(size_t first, size_t end);
+
+      /* an encodeSignalEvent / encodeWaitForEvent between the streams:
+       * before stream AT */
+      struct EventPoint {
+         size_t at;
+         bool signal;
+         std::shared_ptr<Event> event;
+         uint64_t value;
+      };
+      std::vector<EventPoint> _events;
 
       std::shared_ptr<Device> _device;
       std::shared_ptr<CommandQueue> _queue;
