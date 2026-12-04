@@ -3705,6 +3705,13 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * asked for, and nothing in this tree can check a vertex clip distance
     * numerically.
     */
+   /* Our port: the array of ONE, the only shape measured (all 86 of Resident
+    * Evil 4's and Apple's current compiler's `float clip [[clip_distance]] [1]`),
+    * is its element: declared as the element here, and emit_return stores
+    * elems[0] of the one-element aggregate. Longer arrays stay refused.
+    */
+   if (t->kind == AIR_TYPE_ARRAY && t->count == 1 && location == VARYING_SLOT_CLIP_DIST0)
+      t = t->elem;
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -5298,9 +5305,14 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
             nir_store_var(&c->b, c->outputs[i].var, nir_imm_zero(&c->b, 4, 32), 0xf);
             continue;
          }
-         if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
+         /* a one-element clip-distance array is its element (translate_output) */
+         struct air_val *ev = v->elems[i];
+         if (ev && ev->kind == AIR_VAL_AGG && ev->num_elems == 1 &&
+             c->outputs[i].var->data.location == VARYING_SLOT_CLIP_DIST0)
+            ev = ev->elems[0];
+         if (!ev || ev->kind != AIR_VAL_SSA)
             continue; /* a field left undef is a target nothing writes */
-         nir_def *d = v->elems[i]->def;
+         nir_def *d = ev->def;
          if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
             d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
          /* a layer or viewport index written as a uchar or ushort (VFX's
