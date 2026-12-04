@@ -25,6 +25,7 @@
 
 #include "agx_metal.h"
 
+#include "asahi/lib/agx_abi.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 
@@ -248,10 +249,124 @@ agx_metal_lower_bindings(nir_shader *nir, const char **error)
    return true;
 }
 
+unsigned
+agx_metal_table_uniform(unsigned stage, unsigned nr_vbos)
+{
+   switch (stage) {
+   case MESA_SHADER_VERTEX:
+      return AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_COUNT_VK(nr_vbos);
+   case MESA_SHADER_FRAGMENT:
+      return AGX_METAL_FRAGMENT_TABLE_UNIFORM;
+   default:
+      return AGX_METAL_TABLE_UNIFORM;
+   }
+}
+
+/* a draw word at the intrinsic's own width, as hk's
+ * _lower_sysval_to_root_table */
+static nir_def *
+draw_word(nir_builder *b, nir_intrinsic_instr *intr, unsigned offset)
+{
+   return table_load(b, intr->def.num_components, intr->def.bit_size,
+                     nir_imm_int(b, offset), 4);
+}
+
+struct draw_ctx {
+   unsigned nr_vbos;
+   const char *error;
+};
+
+/* hk_nir_lower_descriptors.c lower_uvs_index, on the table's draw words */
+static bool
+lower_draw_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct draw_ctx *ctx = data;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *rep;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_uvs_index_agx: {
+      const unsigned slot = nir_intrinsic_io_semantics(intr).location;
+      rep = nir_u2u16(b, table_load(b, 1, 8,
+                                    nir_imm_int(b, AGX_METAL_DRAW_UVS_INDEX + slot), 1));
+      break;
+   }
+   case nir_intrinsic_load_shader_part_tests_zs_agx:
+      rep = draw_word(b, intr, AGX_METAL_DRAW_NO_EPILOG_DISCARD);
+      break;
+   case nir_intrinsic_load_clip_z_coeff:
+      rep = draw_word(b, intr, AGX_METAL_DRAW_CLIP_Z_COEFF);
+      break;
+   case nir_intrinsic_load_api_sample_mask_agx:
+      rep = draw_word(b, intr, AGX_METAL_DRAW_API_SAMPLE_MASK);
+      break;
+   case nir_intrinsic_load_alpha_to_coverage_agx:
+      rep = draw_word(b, intr, AGX_METAL_DRAW_ALPHA_TO_COVERAGE);
+      break;
+   case nir_intrinsic_load_sample_positions_agx:
+      rep = draw_word(b, intr, AGX_METAL_DRAW_SAMPLE_POSITIONS);
+      break;
+   case nir_intrinsic_load_sample_positions_hi_agx:
+      rep = draw_word(b, intr, AGX_METAL_DRAW_SAMPLE_POSITIONS_HI);
+      break;
+   case nir_intrinsic_load_depth_never_agx:
+      rep = draw_word(b, intr, AGX_METAL_DRAW_DEPTH_NEVER);
+      break;
+   case nir_intrinsic_load_is_first_fan_agx:
+      rep = nir_ieq_imm(b, table_load(b, 1, 16, nir_imm_int(b, AGX_METAL_DRAW_PROVOKING), 2), 1);
+      break;
+   case nir_intrinsic_load_provoking_last:
+      rep = nir_b2b32(b, nir_ieq_imm(b, table_load(b, 1, 16,
+                                                   nir_imm_int(b, AGX_METAL_DRAW_PROVOKING), 2),
+                                     2));
+      break;
+   /* the vertex ABI's uniforms, as hk */
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_base_instance:
+   case nir_intrinsic_load_draw_id: {
+      if (b->shader->info.stage != MESA_SHADER_VERTEX) {
+         ctx->error = "a vertex draw parameter outside the vertex stage";
+         return false;
+      }
+      unsigned base = AGX_ABI_VUNI_FIRST_VERTEX(ctx->nr_vbos), size = 32;
+      if (intr->intrinsic == nir_intrinsic_load_base_instance) {
+         base = AGX_ABI_VUNI_BASE_INSTANCE(ctx->nr_vbos);
+      } else if (intr->intrinsic == nir_intrinsic_load_draw_id) {
+         base = AGX_ABI_VUNI_DRAW_ID(ctx->nr_vbos);
+         size = 16;
+      }
+      nir_def *val = nir_load_preamble(b, 1, size,
+                                       .base = AGX_METAL_VERTEX_UNIFORM_BASE + base);
+      rep = nir_u2uN(b, val, intr->def.bit_size);
+      break;
+   }
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, rep);
+   return true;
+}
+
+bool
+agx_metal_lower_draw_sysvals(nir_shader *nir, unsigned nr_vbos, const char **error)
+{
+   struct draw_ctx ctx = { .nr_vbos = nr_vbos };
+   nir_shader_intrinsics_pass(nir, lower_draw_sysval, nir_metadata_control_flow, &ctx);
+   if (ctx.error) {
+      *error = ctx.error;
+      return false;
+   }
+   return true;
+}
+
 /* hk_shader.c lower_uniforms, for one set */
 static bool
 lower_table_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const unsigned uniform = *(const unsigned *)data;
+
    if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
       /* a 64-bit index is a heap index from agx_nir_lower_g17g_indexed_reads,
@@ -259,21 +374,20 @@ lower_table_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (nir_intrinsic_desc_set(intr) != TABLE_SET ||
           intr->src[0].ssa->bit_size != 32)
          return false;
-      nir_intrinsic_set_desc_set(intr, AGX_METAL_TABLE_UNIFORM);
+      nir_intrinsic_set_desc_set(intr, uniform);
       return true;
    }
    if (intr->intrinsic != nir_intrinsic_load_descriptor_set_agx)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def_replace(&intr->def,
-                   nir_load_preamble(b, 1, 64, .base = AGX_METAL_TABLE_UNIFORM));
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 64, .base = uniform));
    return true;
 }
 
 bool
-agx_metal_lower_table_uniform(nir_shader *nir)
+agx_metal_lower_table_uniform(nir_shader *nir, unsigned uniform)
 {
    return nir_shader_intrinsics_pass(nir, lower_table_uniform,
-                                     nir_metadata_control_flow, NULL);
+                                     nir_metadata_control_flow, &uniform);
 }

@@ -16,5 +16,5 @@ libasahi_metal = static_library(
 executable('air_agx', files('air_agx.c'),
   include_directories : [inc_include, inc_src, inc_asahi],
   dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h],
-  link_with : [libasahi_metal, libasahi_compiler, libasahi_lib],
+  link_with : [libasahi_metal, libasahi_compiler, libasahi_lib, libasahi_layout],
   build_by_default : false)

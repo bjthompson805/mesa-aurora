@@ -69,11 +69,47 @@ struct nir_shader;
 #define AGX_METAL_SAMPLER_HEAP_INDEX   8
 #define AGX_METAL_SAMPLERS_OFFSET \
    (AGX_METAL_TEXTURES_OFFSET + AGX_METAL_MAX_TEXTURES * AGX_METAL_TEXTURE_STRIDE)
-#define AGX_METAL_TABLE_SIZE \
+/* Draw state the driver writes for the vertex and fragment stages, the
+ * values Honeykrisp keeps in its root table's draw block
+ * (hk_nir_lower_descriptors.c lower_uvs_index): one 4-byte word each, read
+ * at the width the intrinsic asks, then the UVS index of every varying slot
+ * (a byte each), for a vertex shader compiled without its fragment shader.
+ */
+#define AGX_METAL_DRAW_OFFSET \
    (AGX_METAL_SAMPLERS_OFFSET + AGX_METAL_MAX_SAMPLERS * AGX_METAL_SAMPLER_STRIDE)
+#define AGX_METAL_DRAW_NO_EPILOG_DISCARD   (AGX_METAL_DRAW_OFFSET + 0)
+#define AGX_METAL_DRAW_API_SAMPLE_MASK     (AGX_METAL_DRAW_OFFSET + 4)
+#define AGX_METAL_DRAW_ALPHA_TO_COVERAGE   (AGX_METAL_DRAW_OFFSET + 8)
+#define AGX_METAL_DRAW_SAMPLE_POSITIONS    (AGX_METAL_DRAW_OFFSET + 12)
+#define AGX_METAL_DRAW_SAMPLE_POSITIONS_HI (AGX_METAL_DRAW_OFFSET + 16)
+#define AGX_METAL_DRAW_DEPTH_NEVER         (AGX_METAL_DRAW_OFFSET + 20)
+#define AGX_METAL_DRAW_PROVOKING           (AGX_METAL_DRAW_OFFSET + 24)
+#define AGX_METAL_DRAW_CLIP_Z_COEFF        (AGX_METAL_DRAW_OFFSET + 28)
+#define AGX_METAL_DRAW_UVS_INDEX           (AGX_METAL_DRAW_OFFSET + 32)
+#define AGX_METAL_DRAW_SIZE                (32 + 64 /* VARYING_SLOT_MAX */)
+#define AGX_METAL_TABLE_SIZE (AGX_METAL_DRAW_OFFSET + AGX_METAL_DRAW_SIZE)
 
 _Static_assert(AGX_METAL_CONSTANT_DATA_OFFSET + 8 <= AGX_METAL_TEXTURES_OFFSET,
                "buffers and the constant-data address fit before the textures");
+_Static_assert(AGX_METAL_DRAW_OFFSET % 4 == 0, "draw words are aligned");
+
+/* The argument table's preamble uniform (16-bit halves) for each stage,
+ * after the uniforms the stage's ABI fixes, where Honeykrisp puts its root
+ * table (hk_compile_nir):
+ *
+ *   kernel    heaps 0..7, table 8 (AGX_METAL_TABLE_UNIFORM)
+ *   vertex    heaps 0..7, the vertex ABI from 8 (agx_abi.h AGX_ABI_VUNI_*:
+ *             the vertex buffer bases and clamps the prolog reads, first
+ *             vertex, base instance, draw id; its size follows the number of
+ *             vertex buffers), then the table
+ *   fragment  AGX_ABI_FUNI_ROOT (12), as hk's root; below it the heaps and
+ *             the epilog's blend constants, which linking moves
+ *             (agx_fs_epilog_key::blend_constant_base)
+ *
+ * Each stage reserves the table's 4 halves after it.
+ */
+#define AGX_METAL_VERTEX_UNIFORM_BASE    8
+#define AGX_METAL_FRAGMENT_TABLE_UNIFORM 12
 
 /* Binds a shader from air_to_nir to the argument table: buffer and constant
  * data accesses by Metal index become loads through the table, textures,
@@ -86,6 +122,19 @@ bool agx_metal_lower_bindings(struct nir_shader *nir, const char **error);
  * load_descriptor_set_agx) becomes the table's preamble uniform, as
  * Honeykrisp's lower_uniforms turns its sets into uniforms.
  */
-bool agx_metal_lower_table_uniform(struct nir_shader *nir);
+bool agx_metal_lower_table_uniform(struct nir_shader *nir, unsigned uniform);
+
+/* the table's uniform for a stage (a mesa_shader_stage); NR_VBOS: the
+ * vertex prolog's vertex buffer count */
+unsigned agx_metal_table_uniform(unsigned stage, unsigned nr_vbos);
+
+/* The draw-state values the vertex and fragment lowerings ask for
+ * (load_uvs_index_agx, load_api_sample_mask_agx, load_first_vertex, ...)
+ * become loads of the table's draw words or, for the vertex ABI's, of their
+ * preamble uniforms. Run before agx_metal_lower_table_uniform. Returns false
+ * with *error set on one it does not know.
+ */
+bool agx_metal_lower_draw_sysvals(struct nir_shader *nir, unsigned nr_vbos,
+                                  const char **error);
 
 #endif
