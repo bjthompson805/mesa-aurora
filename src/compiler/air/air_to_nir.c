@@ -492,6 +492,31 @@ air_val_agg(struct air_ctx *c, unsigned n)
    return v;
 }
 
+/* The member-by-member select of two aggregates of numbers, or NULL when they
+ * are not the same shape or hold anything but numbers (our port).
+ */
+static struct air_val *
+select_agg(struct air_ctx *c, nir_def *cond, struct air_val *a, struct air_val *b)
+{
+   if (!a || !b)
+      return NULL;
+   if (a->kind == AIR_VAL_SSA && b->kind == AIR_VAL_SSA) {
+      if (a->def->num_components != b->def->num_components ||
+          a->def->bit_size != b->def->bit_size)
+         return NULL;
+      return air_val_ssa(c, nir_bcsel(&c->b, cond, a->def, b->def));
+   }
+   if (a->kind != AIR_VAL_AGG || b->kind != AIR_VAL_AGG || a->num_elems != b->num_elems)
+      return NULL;
+   struct air_val *r = air_val_agg(c, a->num_elems);
+   for (unsigned i = 0; i < a->num_elems; i++) {
+      r->elems[i] = select_agg(c, cond, a->elems[i], b->elems[i]);
+      if (!r->elems[i])
+         return NULL;
+   }
+   return r;
+}
+
 void
 air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val)
 {
@@ -4688,6 +4713,24 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return true;
          }
          air_set(c, &in->base, air_val_ptr_select(c, pc, pa, pb));
+         return true;
+      }
+      /* A select between two AGGREGATES of numbers on one condition (our port):
+       * WoW's alpha-tested shadow shader picks one of two texture gathers'
+       * whole `{ <4 x float>, i8 }` results. It is the select of each member,
+       * all the way down.
+       */
+      if (pa->kind == AIR_VAL_AGG || pb->kind == AIR_VAL_AGG) {
+         nir_def *ac = air_get_ssa(c, in->operands[0]);
+         if (!ac)
+            return false;
+         if (ac->num_components != 1)
+            return air_error(c, "instruction: a vector select between aggregates");
+         struct air_val *r = select_agg(c, ac, pa, pb);
+         if (!r)
+            return air_error(c, "instruction: a select between aggregates that are not "
+                                "the same shape of numbers");
+         air_set(c, &in->base, r);
          return true;
       }
       nir_def *cond = air_get_ssa(c, in->operands[0]);
