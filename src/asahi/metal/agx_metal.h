@@ -40,9 +40,48 @@
 #define AGX_METAL_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
+#include "agx_compile.h"
+
 struct nir_shader;
+
+/* agx_metal_compile */
+struct agx_metal_compile_options {
+   /* fragment: the pipeline's rasterSampleCount (0 means 1) */
+   unsigned samples;
+   /* kernel: compile without the native constant program */
+   bool no_cprog;
+};
+
+struct agx_metal_shader {
+   unsigned stage; /* mesa_shader_stage */
+   struct agx_shader_part part;
+   /* the argument table's preamble uniform (agx_metal_table_uniform) */
+   unsigned table_uniform;
+   /* vertex: the prolog's vertex buffer count */
+   unsigned nr_vbos;
+   /* textures read through the heaps (agx_nir_lower_g17g_indexed_reads) */
+   bool indexed;
+   /* kernel: with a native constant program */
+   bool cprog;
+};
+
+enum agx_metal_status {
+   AGX_METAL_OK,
+   AGX_METAL_FAIL,  /* *why: the step and its reason */
+   AGX_METAL_SKIP,  /* *why: a form not handled yet */
+};
+
+/* One Metal function, an AIR module (air_metallib_parse gives a library's),
+ * to M5 machine code in out->part (its binary is malloc'd: free it). *why
+ * is allocated on MEMCTX. Function constants are all zero for now.
+ */
+enum agx_metal_status
+agx_metal_compile(void *memctx, const void *bitcode, size_t size,
+                  const struct agx_metal_compile_options *opts,
+                  struct agx_metal_shader *out, const char **why);
 
 #define AGX_METAL_MAX_BUFFERS  31
 #define AGX_METAL_MAX_TEXTURES 128
