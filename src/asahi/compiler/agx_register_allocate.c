@@ -1006,7 +1006,12 @@ sort_by_size(const void *a_, const void *b_, void *sizes_)
    const enum agx_size *sizes = sizes_;
    const unsigned *a = a_, *b = b_;
 
-   return sizes[*b] - sizes[*a];
+   /* qsort is not stable and C libraries order equal elements differently
+    * (FreeBSD's and Darwin's qsort_r do): break ties by index, so the
+    * allocation is the same wherever the compiler runs */
+   if (sizes[*b] != sizes[*a])
+      return sizes[*b] - sizes[*a];
+   return (*a > *b) - (*a < *b);
 }
 
 /*
@@ -3286,8 +3291,13 @@ agx_ra_impl(agx_context *ctx, bool disable_remat)
          effective_demand = agx_calc_register_demand(ctx, false);
       }
 
-      /* The resulting program can now be assigned registers */
-      assert(effective_demand <= max_possible_regs && "spiller post-condition");
+      /* The resulting program can now be assigned registers. Under a budget
+       * cut (a retry), the lowered file is only a spill target for headroom:
+       * pinned values can keep the spiller a few registers above it, and
+       * assignment gets the whole file (below), which is what the program
+       * must fit. A failed assignment still retries with a larger cut. */
+      assert(effective_demand <= (budget_cut ? uncut_regs : max_possible_regs) &&
+             "spiller post-condition");
    }
 
    /* The cut only lowers the spill target; assignment gets the whole file. */

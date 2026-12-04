@@ -615,8 +615,13 @@ cmp_dist(const void *left_, const void *right_, void *ctx_)
 
    if (remat_left != remat_right)
       return remat_left ? 1 : -1;
-   else
+   else if (left->dist != right->dist)
       return (left->dist > right->dist) - (left->dist < right->dist);
+
+   /* Equal distances: by node, so the spill choice doesn't depend on how a
+    * C library's qsort orders equal elements (FreeBSD's and Darwin's
+    * differ) */
+   return (left->node > right->node) - (left->node < right->node);
 }
 
 /*
