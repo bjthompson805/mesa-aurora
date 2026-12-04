@@ -147,10 +147,9 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
       /* hk_compile_nir's fragment lowering, without sample shading: colour
        * outputs to the epilog, the deferred M5 coverage update,
        * interpolation with the layer as a varying */
-      struct agx_fs_epilog_link_info epilog = { 0 };
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device, CHIP,
-               &epilog);
+               &out->epilog);
       NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5);
       NIR_PASS(_, nir, agx_nir_apply_api_mask_to_force_early, CHIP);
       /* M5 has no encoding for reading the sample count (SR samples_log2):
@@ -163,13 +162,12 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
       /* hk_lower_hw_vs for M5. No default point size: Metal's point
        * primitives need the shader's [[point_size]] (our reading of the
        * Metal spec; hk writes one for Vulkan) */
-      struct agx_unlinked_uvs_layout uvs = { 0 };
       NIR_PASS(_, nir, nir_lower_point_size, 1.0f, 511.95f);
       NIR_PASS(_, nir, agx_nir_preserve_position_order);
       NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
       NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
       NIR_PASS(_, nir, agx_nir_lower_default_layer);
-      NIR_PASS(_, nir, agx_nir_lower_uvs, &uvs, true, false, -1);
+      NIR_PASS(_, nir, agx_nir_lower_uvs, &out->uvs, true, false, -1);
    }
    if (graphics && !agx_metal_lower_draw_sysvals(nir, nr_vbos, &err)) {
       ralloc_free(ctx);

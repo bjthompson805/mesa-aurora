@@ -44,6 +44,8 @@
 #include <stdint.h>
 
 #include "agx_compile.h"
+#include "asahi/lib/agx_linker.h"
+#include "asahi/lib/agx_uvs.h"
 
 struct nir_shader;
 
@@ -66,6 +68,12 @@ struct agx_metal_shader {
    bool indexed;
    /* kernel: with a native constant program */
    bool cprog;
+   /* vertex: the unlinked UVS layout (agx_nir_lower_uvs), for the draw
+    * state and the fragment shader's linkage */
+   struct agx_unlinked_uvs_layout uvs;
+   /* fragment: what the epilog needs to know of the main part
+    * (agx_nir_lower_fs_output_to_epilog_for_device) */
+   struct agx_fs_epilog_link_info epilog;
 };
 
 enum agx_metal_status {
