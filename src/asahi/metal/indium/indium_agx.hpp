@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../agx_metal_blit.h"
 #include "../agx_metal_render.h"
 #include "../agx_metal_runtime.h"
 #include "../agx_metal_texture.h"
@@ -818,6 +819,52 @@ namespace IndiumAgx {
    private:
       std::shared_ptr<Device> _device;
       Indium::DepthStencilDescriptor _descriptor;
+   };
+
+   /* blit.cpp: copies and mipmaps as libagx kernel launches in one CDM
+    * stream (agx_metal_blit.h) */
+   class BlitCommandEncoder : public Indium::BlitCommandEncoder, public ActiveEncoder {
+   public:
+      BlitCommandEncoder(std::shared_ptr<Device> device, std::shared_ptr<CommandBuffer> commandBuffer);
+      ~BlitCommandEncoder() override;
+      bool init();
+
+      void endEncoding() override;
+      void copy(const std::shared_ptr<Indium::Buffer> &source, size_t sourceOffset, const std::shared_ptr<Indium::Buffer> &destination, size_t destinationOffset, size_t size) override;
+      void copy(const std::shared_ptr<Indium::Buffer> &source, size_t sourceOffset, size_t sourceBytesPerRow, size_t sourceBytesPerImage, Indium::Size sourceSize, const std::shared_ptr<Indium::Texture> &destination, size_t destinationSlice, size_t destinationLevel, Indium::Origin destinationOrigin, Indium::BlitOption options) override;
+      void copy(const std::shared_ptr<Indium::Texture> &source, size_t sourceSlice, size_t sourceLevel, Indium::Origin sourceOrigin, Indium::Size sourceSize, const std::shared_ptr<Indium::Buffer> &destination, size_t destinationOffset, size_t destinationBytesPerRow, size_t destinationBytesPerImage, Indium::BlitOption options) override;
+      void copy(const std::shared_ptr<Indium::Texture> &source, const std::shared_ptr<Indium::Texture> &destination) override;
+      void copy(const std::shared_ptr<Indium::Texture> &source, size_t sourceSlice, size_t sourceLevel, const std::shared_ptr<Indium::Texture> &destination, size_t destinationSlice, size_t destinationLevel, size_t sliceCount, size_t levelCount) override;
+      void copy(const std::shared_ptr<Indium::Texture> &source, size_t sourceSlice, size_t sourceLevel, Indium::Origin sourceOrigin, Indium::Size sourceSize, const std::shared_ptr<Indium::Texture> &destination, size_t destinationSlice, size_t destinationLevel, Indium::Origin destinationOrigin) override;
+      void fillBuffer(const std::shared_ptr<Indium::Buffer> &buffer, Indium::Range<size_t> range, uint8_t value) override;
+      void generateMipmapsForTexture(const std::shared_ptr<Indium::Texture> &texture) override;
+      void synchronize(const std::shared_ptr<Indium::Buffer> &buffer) override;
+      void synchronize(const std::shared_ptr<Indium::Texture> &texture) override;
+      void sampleCounters(const std::shared_ptr<Indium::CounterSampleBuffer> &sampleBuffer, size_t sampleIndex, bool barrier) override;
+      void updateFence(const std::shared_ptr<Indium::Fence> &fence) override;
+      void waitForFence(const std::shared_ptr<Indium::Fence> &fence) override;
+
+      void finish() override;
+      uint64_t alloc(enum agx_metal_mem_kind kind, size_t size, unsigned align, void **cpu);
+
+   private:
+      /* a texture of this device with its layout, or null (logged) */
+      std::shared_ptr<Texture> texture(const std::shared_ptr<Indium::Texture> &t, const char *method);
+      std::shared_ptr<Buffer> buffer(const std::shared_ptr<Indium::Buffer> &b, const char *method);
+      /* a WIDTH x HEIGHT region at (X, Y) of LEVEL and SLICE inside the texture */
+      bool inside(const Texture &t, size_t slice, size_t level, Indium::Origin origin, Indium::Size size,
+                  const char *method);
+      void check(bool ok, const char *method, const char *why);
+
+      std::shared_ptr<Device> _device;
+      std::shared_ptr<CommandBuffer> _commandBuffer;
+      struct agx_metal_blit *_blit = nullptr;
+      bool _ended = false;
+      bool _failed = false;
+      std::vector<std::unique_ptr<GpuMemory>> _blocks[3];
+      size_t _used[3] = {};
+      struct agx_metal_allocator _allocator {};
+      std::vector<std::shared_ptr<void>> _retained;
    };
 
    class RenderCommandEncoder : public Indium::RenderCommandEncoder, public ActiveEncoder {

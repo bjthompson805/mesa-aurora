@@ -171,8 +171,16 @@ std::shared_ptr<Indium::ParallelRenderCommandEncoder> CommandBuffer::parallelRen
 }
 
 std::shared_ptr<Indium::BlitCommandEncoder> CommandBuffer::blitCommandEncoder() {
-   INDIUM_AGX_NOT_IMPLEMENTED("CommandBuffer::blitCommandEncoder");
-   return nullptr;
+   if (_committed) {
+      log("blitCommandEncoder: the command buffer is committed");
+      return nullptr;
+   }
+   endActiveEncoder();
+   auto encoder = std::make_shared<BlitCommandEncoder>(_device, shared_from_this());
+   if (!encoder->init())
+      return nullptr;
+   _active = encoder.get();
+   return encoder;
 }
 
 std::shared_ptr<Indium::BlitCommandEncoder> CommandBuffer::blitCommandEncoder(const Indium::BlitPassDescriptor &) {

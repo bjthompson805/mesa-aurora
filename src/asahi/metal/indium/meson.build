@@ -17,7 +17,8 @@ if host_machine.system() == 'darwin'
   indium_agx_link_args += ['-Wl,-install_name,/usr/lib/native/libindium_agx.dylib']
 endif
 
-indium_agx_files = files('base.cpp', 'device.cpp', 'command.cpp', 'texture.cpp', 'render.cpp')
+indium_agx_files = files('base.cpp', 'device.cpp', 'command.cpp', 'texture.cpp', 'render.cpp',
+                         'blit.cpp')
 indium_agx_deps = []
 
 # IndiumKit (CAMetalLayer's backend) on Wayland, kit.cpp: wayland-client

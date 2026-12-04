@@ -12,6 +12,7 @@ libasahi_metal = static_library(
   'asahi_metal',
   files('agx_metal_lower.c', 'agx_metal_compile.c', 'agx_metal_dispatch.c',
         'agx_metal_runtime.c', 'agx_metal_texture.c', 'agx_metal_render.c',
+        'agx_metal_blit.c',
         # Honeykrisp's M5 texture, PBE and sampler packers and render-command
         # helpers (no Vulkan types), shared by everything below
         '../vulkan/hk_native_descriptor_pack.c', '../vulkan/hk_native_sampler.c',

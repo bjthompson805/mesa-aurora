@@ -140,6 +140,12 @@ agx_metal_render_context_create(struct agx_device *dev, const char **why)
    return ctx;
 }
 
+struct agx_device *
+agx_metal_render_context_device(const struct agx_metal_render_context *ctx)
+{
+   return ctx->dev;
+}
+
 void
 agx_metal_render_context_destroy(struct agx_metal_render_context *ctx)
 {
@@ -1943,25 +1949,24 @@ fail:
    return false;
 }
 
-/* A libagx precompiled kernel over THREADS threads (rounded up to whole
- * workgroups; the kernel checks its bound) with DATA as its arguments,
- * appended with the strong barrier to the CDM stream CDM + *LENGTH, as
- * hk_dispatch_precomp_m5 launches one (hk_cmd_dispatch.c:1645-1790): the
- * arguments at the precompiled ABI's uniforms, rodata, the state-loader
- * program, a direct launch of global threads. */
-static bool
-precomp_append(struct agx_metal_render_context *ctx, enum libagx_program idx, uint32_t threads,
-               const void *data, size_t data_size, const struct agx_metal_allocator *alloc,
-               void *cdm, size_t capacity, size_t *length,
-               struct agx_metal_compute_resources *resources, const char **why)
+/* hk_dispatch_precomp_m5 (hk_cmd_dispatch.c:1645-1790): the arguments at
+ * the precompiled ABI's uniforms, rodata, the state-loader program, a
+ * direct launch of global threads (agx_metal_render.h) */
+bool
+agx_metal_precomp_append(struct agx_metal_render_context *ctx, unsigned idx,
+                         const uint32_t threads[3], const void *data, size_t data_size,
+                         const struct agx_metal_allocator *alloc, void *cdm, size_t capacity,
+                         size_t *length, struct agx_metal_compute_resources *resources,
+                         const char **why)
 {
-   struct agx_precompiled_shader *prog = agx_get_precompiled(&ctx->bg_eot, idx);
+   struct agx_precompiled_shader *prog =
+      idx < LIBAGX_NUM_PROGRAMS ? agx_get_precompiled(&ctx->bg_eot, idx) : NULL;
    if (!prog || !prog->bo || !prog->info.main_size || !prog->info.nr_gprs ||
        prog->info.nr_preamble_gprs || prog->info.printf_uniform || prog->info.agx3_tps_size ||
        prog->info.local_size || !prog->info.agx3_staging_known ||
        (prog->info.rodata.size_16 && !prog->rodata_offset) ||
-       !prog->b.workgroup.x || prog->b.workgroup.y != 1 || prog->b.workgroup.z != 1 ||
-       !threads || data_size == 0 || data_size > 4096)
+       !prog->b.workgroup.x || !prog->b.workgroup.y || !prog->b.workgroup.z ||
+       !threads[0] || !threads[1] || !threads[2] || data_size == 0 || data_size > 4096)
       REFUSE("a precompiled kernel this launch does not handle");
 
    /* hk_agx3_g17p_precompiled_data_layout: whole dwords */
@@ -2019,13 +2024,19 @@ precomp_append(struct agx_metal_render_context *ctx, enum libagx_program idx, ui
       REFUSE("the precompiled kernel's launch");
    memcpy(program_cpu, program.bytes, program.length);
 
-   const uint32_t local = prog->b.workgroup.x;
-   const struct agx3_compute_direct_grid grid = {
+   const uint32_t local[3] = {prog->b.workgroup.x, prog->b.workgroup.y, prog->b.workgroup.z};
+   struct agx3_compute_direct_grid grid = {
       .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-      .size = {DIV_ROUND_UP(threads, local) * local, 1, 1},
-      .local_size = {local, 1, 1},
-      .dimensions = 1,
+      .local_size = {local[0], local[1], local[2]},
    };
+   /* the exact thread count, as hk (its grid.count): the launch runs a
+    * partial last workgroup of global threads (libagx_copy_uint4 and its
+    * kin have no bounds check) */
+   for (unsigned i = 0; i < 3; i++)
+      grid.size[i] = threads[i];
+   grid.dimensions = grid.size[2] != 1 || local[2] != 1   ? 3
+                     : grid.size[1] != 1 || local[1] != 1 ? 2
+                                                          : 1;
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cdm + *length,
       .capacity = capacity - *length,
@@ -2033,7 +2044,7 @@ precomp_append(struct agx_metal_render_context *ctx, enum libagx_program idx, ui
    if (*length > capacity || !agx3_m5_native_compute_dispatch_append(&launch, &grid, 5, &sink))
       REFUSE("the precompiled kernel's CDM launch");
    *length += sink.length;
-   *resources = (struct agx_metal_compute_resources){.threads = local};
+   *resources = (struct agx_metal_compute_resources){.threads = local[0] * local[1] * local[2]};
    return true;
 
 fail:
@@ -2090,8 +2101,10 @@ icb_prepass(struct agx_metal_pass *pass, uint64_t vdm, struct agx_metal_command 
          .object_class = x->object_class,
          .chip = record_chip,
       };
-      if (!precomp_append(pass->ctx, LIBAGX_METAL_ICB_PATCH, x->nr_slots, &args, sizeof(args),
-                          alloc, cdm_cpu, capacity, &length, &out->pre_resources[e], why))
+      const uint32_t threads[3] = {x->nr_slots, 1, 1};
+      if (!agx_metal_precomp_append(pass->ctx, LIBAGX_METAL_ICB_PATCH, threads, &args,
+                                    sizeof(args), alloc, cdm_cpu, capacity, &length,
+                                    &out->pre_resources[e], why))
          goto fail;
    }
    if (!agx_metal_cdm_terminate(pass->ctx->dev, cdm_cpu, capacity, &length))

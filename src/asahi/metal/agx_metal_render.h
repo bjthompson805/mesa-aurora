@@ -64,6 +64,7 @@ struct agx_metal_render_context;
 struct agx_metal_render_context *
 agx_metal_render_context_create(struct agx_device *dev, const char **why);
 void agx_metal_render_context_destroy(struct agx_metal_render_context *ctx);
+struct agx_device *agx_metal_render_context_device(const struct agx_metal_render_context *ctx);
 
 /* --- pipelines --------------------------------------------------------- */
 
@@ -267,6 +268,19 @@ struct agx_metal_command;
 bool agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
                         const char **why);
 void agx_metal_pass_abort(struct agx_metal_pass *pass);
+
+/* A libagx precompiled kernel (enum libagx_program) over exactly THREADS
+ * global threads (the last workgroup partial, as hk launches them) with DATA as its
+ * arguments, appended with the strong barrier (flags 5) to the CDM stream
+ * at CDM + *LENGTH (CAPACITY bytes, AGX_METAL_LAUNCH_CDM_SIZE per launch),
+ * its memory from ALLOC, as Honeykrisp launches one on the M5;
+ * *RESOURCES gets its dispatch profile. */
+bool agx_metal_precomp_append(struct agx_metal_render_context *ctx, unsigned program,
+                              const uint32_t threads[3], const void *data, size_t data_size,
+                              const struct agx_metal_allocator *alloc, void *cdm,
+                              size_t capacity, size_t *length,
+                              struct agx_metal_compute_resources *resources,
+                              const char **why);
 
 /* --- submission --------------------------------------------------------- */
 
