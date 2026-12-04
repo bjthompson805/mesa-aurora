@@ -2049,11 +2049,16 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
     * both compiled through ir3 without a word, which is the failure this
     * refusal exists to replace.
     */
-   if (index >= MAX_VERTEX_GENERIC_ATTRIBS)
-      return air_error(c, "interface: vertex attribute %u (%s), and NIR has %u generic "
-                          "vertex attributes",
-                       (unsigned)index, name ? name : "unnamed",
-                       MAX_VERTEX_GENERIC_ATTRIBS);
+   /* Our port, for the AGX path: index n is VERT_ATTRIB_GENERIC0 + n for all
+    * of Metal's 31 (0..30), as spirv_to_nir numbers Vulkan's vertex inputs
+    * past 16 (vtn_variables.c) and as the AGX code reads them
+    * (inputs_read >> VERT_ATTRIB_GENERIC0, AGX_MAX_ATTRIBS 32). Running onto
+    * VERT_ATTRIB_EDGEFLAG's value matters only to GL's state tracker and to
+    * ir3, which this tree does not feed.
+    */
+   if (index >= 31)
+      return air_error(c, "interface: vertex attribute %u (%s), and Metal has 31",
+                       (unsigned)index, name ? name : "unnamed");
 
    /* Two members at one index would make two NIR inputs at one location, two
     * VFD fetches into the same register, and a pipeline whose element array is
