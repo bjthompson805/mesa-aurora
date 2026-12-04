@@ -12,7 +12,7 @@ inc_asahi = include_directories([
 subdir('isa')
 
 with_asahi_common = with_gallium_asahi or with_asahi_vk or \
-                    with_tools.contains('asahi')
+                    with_asahi_metal or with_tools.contains('asahi')
 
 if with_asahi_common
    subdir('genxml')
@@ -21,7 +21,7 @@ if with_asahi_common
    subdir('clc')
 endif
 
-if with_gallium_asahi or with_asahi_vk
+if with_gallium_asahi or with_asahi_vk or with_asahi_metal
    subdir('layout')
    subdir('lib')
 elif dep_iokit.found()
@@ -33,7 +33,7 @@ elif dep_iokit.found()
 endif
 
 # Metal on AGX (m5-metal): needs the compiler and lib above
-if with_gallium_asahi or with_asahi_vk
+if with_gallium_asahi or with_asahi_vk or with_asahi_metal
    subdir('metal')
 endif
 

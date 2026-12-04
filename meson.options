@@ -908,3 +908,12 @@ option(
   value : false,
   description : 'Build panfrost Rust components.'
 )
+
+option(
+  'asahi-metal',
+  type : 'boolean',
+  value : false,
+  description : 'Build Metal on AGX (src/asahi/metal: air_agx, metal_run, ' +
+                'metal_draw) and the asahi compiler and lib it needs, ' +
+                'without the asahi Gallium or Vulkan drivers.'
+)

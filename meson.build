@@ -312,6 +312,8 @@ with_imagination_srv = get_option('imagination-srv')
 with_microsoft_vk = _vulkan_drivers.contains('microsoft-experimental')
 with_nouveau_vk = _vulkan_drivers.contains('nouveau')
 with_asahi_vk = _vulkan_drivers.contains('asahi')
+# Metal on AGX alone (src/asahi/metal), e.g. as Mach-O for Darwin processes
+with_asahi_metal = get_option('asahi-metal')
 with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
 with_any_vk = _vulkan_drivers.length() != 0
@@ -356,6 +358,7 @@ with_vdrm = [
   freedreno_kmds.contains('virtio'),
   with_gallium_asahi,
   with_asahi_vk,
+  with_asahi_metal,
   with_intel_virtio,
 ].contains(true)
 
@@ -809,10 +812,13 @@ endif
 allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
 
 with_gallium_drisw_kms = false
-if system_has_kms_drm
+# Metal on AGX talks to agxdrm through libdrm, also from a host that Meson
+# does not count as a DRM system: Darwin processes on FreeBSD (darwin.ko
+# passes the DRM ioctls through to the FreeBSD kernel).
+if system_has_kms_drm or with_asahi_metal
   dep_libdrm = dependency(
     'libdrm', version : '>=' + _drm_ver,
-    required : with_dri2 or with_dri or with_gbm,
+    required : with_dri2 or with_dri or with_gbm or with_asahi_metal,
     allow_fallback: allow_fallback_for_libdrm,
     default_options : {
       'auto_features' : 'disabled',
@@ -1031,7 +1037,7 @@ endif
 
 with_driver_using_cl = [
   with_gallium_iris, with_gallium_crocus, with_intel_vk, with_intel_hasvk,
-  with_gallium_asahi, with_asahi_vk,
+  with_gallium_asahi, with_asahi_vk, with_asahi_metal,
   with_tools.contains('asahi'),
   with_gallium_panfrost, with_panfrost_vk,
   with_gallium_rusticl,
@@ -1054,8 +1060,8 @@ with_llvm = with_llvm \
   .enable_if(with_clc, error_message : 'CLC requires LLVM')
 
 with_poly = [
-  with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
-  with_kosmickrisp_vk,
+  with_gallium_asahi, with_asahi_vk, with_asahi_metal,
+  with_tools.contains('asahi'), with_kosmickrisp_vk,
 ].contains(true)
 
 dep_clc = null_dep
@@ -1073,6 +1079,7 @@ with_gfx_compute = [
   with_any_opengl,
   with_any_vk,
   with_clc,
+  with_asahi_metal,
   with_gallium_va and with_video_encode,
   with_gallium_mediafoundation and with_video_encode,
 ].contains(true)
