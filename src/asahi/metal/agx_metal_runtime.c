@@ -120,6 +120,8 @@ agx_metal_bo_alloc(struct agx_device *dev, size_t size, unsigned align, unsigned
       bo_flags |= AGX_BO_EXEC | AGX_BO_LOW_VA;
    if (flags & AGX_METAL_BO_CACHED)
       bo_flags |= AGX_BO_WRITEBACK;
+   if (flags & AGX_METAL_BO_SHAREABLE)
+      bo_flags |= AGX_BO_SHAREABLE;
    struct agx_bo *bo = agx_bo_create(dev, size, align, bo_flags, label);
    if (!bo)
       return false;
@@ -139,6 +141,12 @@ agx_metal_bo_free(struct agx_device *dev, struct agx_metal_bo *bo)
    if (bo->bo)
       agx_bo_unreference(dev, bo->bo);
    memset(bo, 0, sizeof(*bo));
+}
+
+int
+agx_metal_bo_export(struct agx_device *dev, const struct agx_metal_bo *bo)
+{
+   return bo->bo ? agx_bo_export(dev, bo->bo) : -1;
 }
 
 int

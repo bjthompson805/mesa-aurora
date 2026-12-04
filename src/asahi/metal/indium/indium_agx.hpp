@@ -63,6 +63,7 @@ namespace IndiumAgx {
    class Device;
    class CommandQueue;
    class CommandBuffer;
+   class Texture;
 
    /* A BO the GPU may use until the command buffer that holds it completes. */
    class GpuMemory {
@@ -77,6 +78,7 @@ namespace IndiumAgx {
       void *map() const { return _bo.map; }
       uint64_t va() const { return _bo.va; }
       size_t size() const { return _bo.size; }
+      int exportFd() const;
 
    private:
       std::shared_ptr<Device> _device;
@@ -166,6 +168,9 @@ namespace IndiumAgx {
       std::shared_ptr<Indium::Library> newLibrary(const void *data, size_t length) override;
       std::shared_ptr<Indium::Library> newLibrary(const void *spirv, size_t length, const Indium::LibraryReflection &reflection, std::string *errorMessage) override;
       std::shared_ptr<Indium::Texture> newTexture(const Indium::TextureDescriptor &descriptor) override;
+      /* newTexture, in memory that can be exported as a dma-buf when
+       * SHAREABLE (a layer's images, kit.cpp) */
+      std::shared_ptr<Texture> createTexture(const Indium::TextureDescriptor &descriptor, bool shareable);
       std::shared_ptr<Indium::Heap> newHeap(const Indium::HeapDescriptor &descriptor) override;
       Indium::SizeAndAlign heapBufferSizeAndAlign(size_t length, Indium::ResourceOptions options) override;
       Indium::SizeAndAlign heapTextureSizeAndAlign(const Indium::TextureDescriptor &descriptor) override;
@@ -255,6 +260,8 @@ namespace IndiumAgx {
       /* for rendering into it: its layout and memory */
       const struct agx_metal_image *image() const { return _image; }
       uint64_t va() const { return _memory->va(); }
+      /* a new dma-buf fd of its memory (createTexture shareable), or -1 */
+      int exportFd() const { return _memory->exportFd(); }
 
    private:
       /* the rows of REGION at LEVEL and SLICE, checked; throws */
@@ -519,6 +526,8 @@ namespace IndiumAgx {
       bool _completed = false;
       std::vector<Handler> _scheduledHandlers;
       std::vector<Handler> _completedHandlers;
+      /* presented once the GPU work is done (complete()) */
+      std::vector<std::shared_ptr<Indium::Drawable>> _drawables;
    };
 
    class ComputeCommandEncoder : public Indium::ComputeCommandEncoder, public ActiveEncoder {

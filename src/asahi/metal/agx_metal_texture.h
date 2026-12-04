@@ -59,6 +59,10 @@ struct ail_layout;
  * (enum pipe_format) */
 const struct ail_layout *agx_metal_image_layout(const struct agx_metal_image *image);
 unsigned agx_metal_image_pipe_format(const struct agx_metal_image *image);
+/* the row stride a dma-buf of the image (level 0, GPU tiled) is described
+ * with: ail_get_wsi_stride_B, what an importer checks (agx_pipe.c
+ * agx_resource_from_handle) */
+uint32_t agx_metal_image_wsi_stride(const struct agx_metal_image *image);
 /* an MTLPixelFormat's pipe format, PIPE_FORMAT_NONE (0) when not handled */
 unsigned agx_metal_pixel_format_to_pipe(unsigned pixel_format);
 

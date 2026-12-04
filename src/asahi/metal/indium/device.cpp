@@ -31,6 +31,10 @@ GpuMemory::~GpuMemory() {
       agx_metal_bo_free(_device->agx(), &_bo);
 }
 
+int GpuMemory::exportFd() const {
+   return agx_metal_bo_export(_device->agx(), &_bo);
+}
+
 /* -- the device ----------------------------------------------------------- */
 
 Device::Device(struct agx_device *dev) : _dev(dev) {

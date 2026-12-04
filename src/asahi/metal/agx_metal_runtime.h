@@ -50,6 +50,8 @@ enum agx_metal_bo_flags {
     * coherent with the GPU (hk_physical_device.c:2392-2398,
     * hk_device_memory.c:521-522) */
    AGX_METAL_BO_CACHED = 1 << 1,
+   /* exportable as a dma-buf (agx_metal_bo_export): not VM-private */
+   AGX_METAL_BO_SHAREABLE = 1 << 2,
 };
 
 struct agx_metal_bo {
@@ -63,6 +65,8 @@ struct agx_metal_bo {
 bool agx_metal_bo_alloc(struct agx_device *dev, size_t size, unsigned align,
                         unsigned flags, const char *label, struct agx_metal_bo *out);
 void agx_metal_bo_free(struct agx_device *dev, struct agx_metal_bo *bo);
+/* A new dma-buf fd of a BO made with AGX_METAL_BO_SHAREABLE, or -1. */
+int agx_metal_bo_export(struct agx_device *dev, const struct agx_metal_bo *bo);
 
 /* -- syncobjs ------------------------------------------------------------- */
 

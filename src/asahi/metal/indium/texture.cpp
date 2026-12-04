@@ -149,6 +149,10 @@ namespace {
 }
 
 std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescriptor &descriptor) {
+   return createTexture(descriptor, false);
+}
+
+std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &descriptor, bool shareable) {
    if (!_textureHeap.valid() || !_samplerHeap.valid()) {
       INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture without the texture heap");
       return nullptr;
@@ -216,14 +220,17 @@ std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescrip
    }
 
    /* the memory as a buffer's (newBuffer): write-back unless write-combining
-    * is asked for, mapped whatever the storage mode */
+    * is asked for, mapped whatever the storage mode. Shareable memory (a
+    * layer's images, which another process reads as dma-bufs) is
+    * write-combined: no CPU cache between the processes (my choice) */
    const bool writeCombined =
-      (static_cast<size_t>(descriptor.resourceOptions) &
-       static_cast<size_t>(Indium::ResourceOptions::CPUCacheModeWriteCombined)) != 0;
+      shareable || (static_cast<size_t>(descriptor.resourceOptions) &
+                    static_cast<size_t>(Indium::ResourceOptions::CPUCacheModeWriteCombined)) != 0;
    const uint64_t size = agx_metal_image_size(image);
+   const unsigned flags = (writeCombined ? 0 : AGX_METAL_BO_CACHED) | (shareable ? AGX_METAL_BO_SHAREABLE : 0);
    auto memory = std::make_unique<GpuMemory>(shared_from_this(), size_t(size),
-                                             agx_metal_image_alignment(),
-                                             writeCombined ? 0 : AGX_METAL_BO_CACHED, "Metal texture");
+                                             agx_metal_image_alignment(), flags,
+                                             shareable ? "Metal drawable" : "Metal texture");
    if (!memory->valid()) {
       log("newTexture: allocating %llu bytes failed", static_cast<unsigned long long>(size));
       agx_metal_image_free(image);

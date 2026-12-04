@@ -185,8 +185,20 @@ void CommandBuffer::commit() {
    _queue->commit(shared_from_this());
 }
 
-void CommandBuffer::presentDrawable(std::shared_ptr<Indium::Drawable>) {
-   INDIUM_AGX_NOT_IMPLEMENTED("CommandBuffer::presentDrawable");
+/* The drawable is presented when the command buffer's GPU work is done
+ * (complete()), so the compositor never reads an image still being
+ * rendered: Metal presents once the buffer is scheduled and lets the
+ * display wait on the GPU; with no fence handed to the compositor, waiting
+ * here is what keeps that order (my choice). */
+void CommandBuffer::presentDrawable(std::shared_ptr<Indium::Drawable> drawable) {
+   if (!drawable)
+      return;
+   if (_committed) {
+      log("presentDrawable: the command buffer is committed");
+      return;
+   }
+   std::lock_guard<std::mutex> lock(_mutex);
+   _drawables.push_back(std::move(drawable));
 }
 
 void CommandBuffer::addScheduledHandler(Handler handler) {
@@ -319,6 +331,15 @@ void CommandBuffer::complete() {
       agx_metal_syncobj_destroy(_device->agx(), _syncobj);
       _syncobj = 0;
    }
+
+   std::vector<std::shared_ptr<Indium::Drawable>> drawables;
+   {
+      std::lock_guard<std::mutex> lock(_mutex);
+      drawables.swap(_drawables);
+   }
+   for (auto &drawable : drawables)
+      drawable->present();
+   drawables.clear();
 
    {
       std::lock_guard<std::mutex> lock(_mutex);

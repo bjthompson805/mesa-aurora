@@ -94,6 +94,12 @@ agx_metal_image_pipe_format(const struct agx_metal_image *image)
    return image->format;
 }
 
+uint32_t
+agx_metal_image_wsi_stride(const struct agx_metal_image *image)
+{
+   return ail_get_wsi_stride_B(&image->layout, 0);
+}
+
 /* MTLTextureSwizzle -> pipe_swizzle, as hk_image_view.c vk_swizzle_to_pipe
  * (103-122) maps Vulkan's */
 static bool
