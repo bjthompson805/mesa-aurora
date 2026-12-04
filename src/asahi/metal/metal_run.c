@@ -37,10 +37,15 @@
 #include "asahi/lib/agx3_compute_program_core.h"
 #include "asahi/lib/agx_bo.h"
 #include "asahi/lib/agx_device.h"
+#include "asahi/lib/agx_helpers.h"
 #include "asahi/lib/agx_ioto_program_core.h"
+#include "asahi/layout/layout.h"
+#include "asahi/vulkan/hk_native_descriptor_pack.h"
+#include "asahi/vulkan/hk_native_sampler.h"
 #include "compiler/air/nir_air.h"
 #include "compiler/glsl_types.h"
 #include "drm-uapi/asahi_drm.h"
+#include "util/format/u_format.h"
 #include "util/ralloc.h"
 
 #define CHIP     AGX_CHIP_G17G
@@ -78,6 +83,33 @@ bo_new(struct agx_device *dev, size_t size, unsigned align, enum agx_bo_flags fl
       return NULL;
    memset(*map, 0, size);
    return bo;
+}
+
+/* A linear one-level 2D texture's native M5 descriptor, the fields
+ * hk_image_view.c pack_texture sets for one */
+static bool
+pack_linear_2d(enum pipe_format format, uint64_t address, unsigned width,
+               unsigned height, unsigned stride_B,
+               struct hk_native_texture_descriptor *out)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   struct AGX_TEXTURE cfg = { AGX_TEXTURE_header };
+   cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+   cfg.layout = agx_translate_layout(AIL_TILING_LINEAR);
+   cfg.channels = ail_pixel_format[format].channels;
+   cfg.type = ail_pixel_format[format].type;
+   cfg.swizzle_r = agx_channel_from_pipe(desc->swizzle[0]);
+   cfg.swizzle_g = agx_channel_from_pipe(desc->swizzle[1]);
+   cfg.swizzle_b = agx_channel_from_pipe(desc->swizzle[2]);
+   cfg.swizzle_a = agx_channel_from_pipe(desc->swizzle[3]);
+   cfg.address = address;
+   cfg.width = width;
+   cfg.height = height;
+   cfg.first_level = 0;
+   cfg.last_level = 0;
+   cfg.depth = 1;
+   cfg.stride = stride_B - 16;
+   return hk_pack_native_texture(agx_chip_descriptor_generation(CHIP), out, &cfg);
 }
 
 int
@@ -177,9 +209,71 @@ main(int argc, char **argv)
    b0[4] = k_bo->va->addr;
    b0[5] = 8;
 
-   /* uniforms: no texture or sampler heap (halves 0..7), the table's
-    * address at the kernel's table uniform */
+   /* Textures 0 and 1: 64 x N/64, linear; R32Uint holding i*2+1 and
+    * R32Float holding i*4+3. The texture heap (32-byte native descriptors):
+    * entry 0 null, 1 and 2 the textures. The sampler heap: entry 0 the
+    * reserved texel-fetch sampler (hk_init_sampler_heap), 1 nearest and
+    * clamped. The argument table's records carry the descriptors and the
+    * heap indices (agx_metal.h). */
+   const unsigned tw = 64, th = n / 64, tstride = tw * 4;
+   const unsigned sampler_size = agx_chip_sampler_heap_element_size(CHIP);
+   void *tex_map, *theap_map, *sheap_map;
+   struct agx_bo *tex_bo = bo_new(&dev, 2 * tstride * th, 4096, 0,
+                                  "metal_run textures", &tex_map);
+   struct agx_bo *theap_bo = bo_new(&dev, 3 * HK_TEXTURE_DESCRIPTOR_AGX3_SIZE, 64, 0,
+                                    "metal_run texture heap", &theap_map);
+   struct agx_bo *sheap_bo = bo_new(&dev, 2 * sampler_size, 64, 0,
+                                    "metal_run sampler heap", &sheap_map);
+   if (!tex_bo || !theap_bo || !sheap_bo || !sampler_size)
+      FAIL("texture allocation failed");
+   for (unsigned i = 0; i < n; i++) {
+      ((uint32_t *)tex_map)[i] = i * 2 + 1;
+      ((float *)tex_map)[tw * th + i] = (float)(i * 4 + 3);
+   }
+   struct hk_native_texture_descriptor tdesc[3];
+   if (!hk_set_null_native_texture(agx_chip_descriptor_generation(CHIP), &tdesc[0]) ||
+       !pack_linear_2d(PIPE_FORMAT_R32_UINT, tex_bo->va->addr, tw, th, tstride,
+                       &tdesc[1]) ||
+       !pack_linear_2d(PIPE_FORMAT_R32_FLOAT, tex_bo->va->addr + tstride * th, tw, th,
+                       tstride, &tdesc[2]))
+      FAIL("texture descriptor");
+   memcpy(theap_map, tdesc, sizeof(tdesc));
+
+   struct hk_native_sampler_descriptor sdesc[2];
+   const struct hk_native_sampler_state nearest = {
+      .maximum_lod = 1000.0f,
+      .maximum_anisotropy = 1,
+      .magnify = AGX_FILTER_NEAREST,
+      .minify = AGX_FILTER_NEAREST,
+      .mip_filter = AGX_MIP_FILTER_NONE,
+      .wrap_s = AGX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = AGX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = AGX_WRAP_CLAMP_TO_EDGE,
+   };
+   if (!hk_pack_native_txf_sampler(CHIP, &sdesc[0]) ||
+       !hk_pack_native_sampler(CHIP, &sdesc[1], &nearest))
+      FAIL("sampler descriptor");
+   memcpy(sheap_map, &sdesc[0], sampler_size);
+   memcpy((uint8_t *)sheap_map + sampler_size, &sdesc[1], sampler_size);
+
+   for (unsigned t = 0; t < 2; t++) {
+      uint8_t *rec = (uint8_t *)table_map + AGX_METAL_TEXTURES_OFFSET +
+                     t * AGX_METAL_TEXTURE_STRIDE;
+      memcpy(rec + AGX_METAL_TEXTURE_DESCRIPTOR, &tdesc[1 + t], sizeof(tdesc[0]));
+      const uint32_t heap_index = 1 + t;
+      memcpy(rec + 64, &heap_index, 4); /* storage */
+      memcpy(rec + 68, &heap_index, 4); /* sampled */
+   }
+   uint8_t *srec = (uint8_t *)table_map + AGX_METAL_SAMPLERS_OFFSET;
+   memcpy(srec, &sdesc[1], 8);
+   const uint16_t sampler_index = 1;
+   memcpy(srec + AGX_METAL_SAMPLER_HEAP_INDEX, &sampler_index, 2);
+
+   /* uniforms: the texture heap (halves 0..3), the sampler heap (4..7), the
+    * table's address at the kernel's table uniform */
    uint16_t *halves = uni_map;
+   memcpy(&halves[AGX_METAL_TEXTURE_HEAP_UNIFORM], &theap_bo->va->addr, 8);
+   memcpy(&halves[AGX_METAL_TEXTURE_HEAP_UNIFORM + 4], &sheap_bo->va->addr, 8);
    memcpy(&halves[sh.table_uniform], &table_bo->va->addr, 8);
    struct agx3_ioto_uniform_range ranges[2] = { {
       .start_halfs = 0,

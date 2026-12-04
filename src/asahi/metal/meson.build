@@ -21,7 +21,9 @@ executable('air_agx', files('air_agx.c'),
   build_by_default : false)
 
 # one Metal kernel on the M5 through agxdrm (the first end-to-end check)
-executable('metal_run', files('metal_run.c'),
+executable('metal_run', files('metal_run.c',
+    # Honeykrisp's M5 texture and sampler descriptor packers (no Vulkan types)
+    '../vulkan/hk_native_descriptor_pack.c', '../vulkan/hk_native_sampler.c'),
   include_directories : [inc_include, inc_src, libasahi_lib_includes],
   dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h,
                   idep_libagx, idep_libagx_shaders_h, idep_agx_pack, dep_libdrm],
