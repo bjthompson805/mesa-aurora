@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -335,7 +336,7 @@ namespace IndiumAgx {
 
    class Function : public Indium::Function {
    public:
-      Function(std::shared_ptr<Device> device, std::shared_ptr<Library> library,
+      Function(std::shared_ptr<Device> device, std::shared_ptr<Library> library, unsigned index,
                const std::string &name, Indium::FunctionType type,
                std::shared_ptr<CompiledShader> compiled, const std::string &error);
 
@@ -346,11 +347,15 @@ namespace IndiumAgx {
 
       const std::shared_ptr<CompiledShader> &compiled() const { return _compiled; }
       const std::string &compileError() const { return _error; }
+      /* the function compiled for a raster sample count (a fragment
+       * function's code depends on it, agx_metal_compile); null with *error */
+      std::shared_ptr<CompiledShader> compiledFor(unsigned samples, std::string *error);
 
    private:
       std::shared_ptr<Device> _device;
       /* the library holds the bytes the bitcode is in */
       std::shared_ptr<Library> _library;
+      unsigned _index;
       Indium::FunctionType _type;
       std::shared_ptr<CompiledShader> _compiled;
       std::string _error;
@@ -369,20 +374,22 @@ namespace IndiumAgx {
       std::shared_ptr<Indium::Device> device() override;
       std::vector<std::string> functionNames() const override;
 
-   private:
-      /* a function's compile, done once per library */
+      /* a function's compile, done once per library and sample count */
       struct Compiled {
          std::shared_ptr<CompiledShader> shader; /* null when it failed */
          enum agx_metal_stage stage = AGX_METAL_STAGE_OTHER;
          std::string error;
       };
-      Compiled compile(unsigned index);
+      Compiled compile(unsigned index, unsigned samples = 1);
 
+   private:
       std::shared_ptr<Device> _device;
       std::vector<uint8_t> _bytes;
       struct agx_metal_library *_parsed;
       std::mutex _compiledMutex;
-      std::vector<std::unique_ptr<Compiled>> _compiled; /* by function index */
+      std::vector<std::unique_ptr<Compiled>> _compiled; /* by function index, one sample */
+      /* fragment functions at 2, 4 or 8 samples, by (index, samples) */
+      std::map<std::pair<unsigned, unsigned>, Compiled> _variants;
    };
 
    class ComputePipelineState : public Indium::ComputePipelineState {

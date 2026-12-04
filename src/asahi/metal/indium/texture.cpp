@@ -161,12 +161,14 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
    switch (descriptor.textureType) {
    case Indium::TextureType::e2D: type = AGX_METAL_IMAGE_2D; break;
    case Indium::TextureType::e2DArray: type = AGX_METAL_IMAGE_2D_ARRAY; break;
+   case Indium::TextureType::e2DMultisample: type = AGX_METAL_IMAGE_2D_MULTISAMPLE; break;
    default:
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture of a type other than 2D and 2D array");
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture of a type other than 2D, 2D array and 2D multisample");
       return nullptr;
    }
-   if (descriptor.sampleCount != 1) {
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (multisampled)");
+   if ((type == AGX_METAL_IMAGE_2D_MULTISAMPLE) != (descriptor.sampleCount > 1)) {
+      log("newTexture: sample count %zu for texture type %d", descriptor.sampleCount,
+          int(descriptor.textureType));
       return nullptr;
    }
    const auto storage = storageModeOf(descriptor.resourceOptions);
@@ -176,10 +178,11 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
    }
    const bool writable = (static_cast<size_t>(descriptor.usage) &
                           static_cast<size_t>(Indium::TextureUsage::ShaderWrite)) != 0;
-   if (writable && type == AGX_METAL_IMAGE_2D_ARRAY) {
-      /* the M5 stores to a layered image as 3D (hk_image_view.c:514-524),
-       * not exercised here yet: refused until it is (my choice) */
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (2D array with ShaderWrite)");
+   if (writable && type != AGX_METAL_IMAGE_2D) {
+      /* the M5 stores to a layered image as 3D (hk_image_view.c:514-524) and
+       * to a multisample one through buffer addressing (591-600), not
+       * exercised here yet: refused until they are (my choice) */
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (2D array or multisample with ShaderWrite)");
       return nullptr;
    }
    if (writable && isSrgb(descriptor.pixelFormat)) {
@@ -188,7 +191,7 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
       return nullptr;
    }
    if (descriptor.depth != 1 ||
-       (type == AGX_METAL_IMAGE_2D && descriptor.arrayLength != 1) ||
+       (type != AGX_METAL_IMAGE_2D_ARRAY && descriptor.arrayLength != 1) ||
        descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX ||
        descriptor.arrayLength > UINT32_MAX || descriptor.mipmapLevelCount > UINT32_MAX) {
       log("newTexture: %zux%zux%zu, %zu layers, %zu levels: not a 2D texture's size",
@@ -204,6 +207,7 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
    info.height = uint32_t(descriptor.height);
    info.layers = uint32_t(descriptor.arrayLength);
    info.levels = uint32_t(descriptor.mipmapLevelCount);
+   info.samples = uint32_t(descriptor.sampleCount);
    info.swizzle[0] = uint8_t(descriptor.swizzle.red);
    info.swizzle[1] = uint8_t(descriptor.swizzle.green);
    info.swizzle[2] = uint8_t(descriptor.swizzle.blue);
@@ -331,6 +335,9 @@ void Texture::checkCopy(const char *method, const Indium::Region &region, size_t
    uint64_t stencilOffset;
    if (agx_metal_image_stencil_layout(_image, &stencilOffset) && agx_metal_image_has_depth(_image))
       throw std::runtime_error(name + " of a combined depth/stencil texture is not handled");
+   /* Metal copies no multisample texture this way (it resolves or blits) */
+   if (agx_metal_image_samples(_image) > 1)
+      throw std::runtime_error(name + " of a multisample texture");
    const size_t levelWidth = std::max<size_t>(_descriptor.width >> level, 1);
    const size_t levelHeight = std::max<size_t>(_descriptor.height >> level, 1);
    if (region.origin.z != 0 || region.size.depth > 1 ||

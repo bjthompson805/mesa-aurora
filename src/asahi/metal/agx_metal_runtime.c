@@ -241,7 +241,7 @@ metal_stage(unsigned stage)
 }
 
 struct agx_metal_shader *
-agx_metal_shader_compile(const void *bitcode, size_t size, bool no_cprog,
+agx_metal_shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
                          enum agx_metal_stage *stage, char **why)
 {
    *why = NULL;
@@ -255,7 +255,7 @@ agx_metal_shader_compile(const void *bitcode, size_t size, bool no_cprog,
       return NULL;
    }
    glsl_type_singleton_init_or_ref();
-   const struct agx_metal_compile_options opts = { .no_cprog = no_cprog };
+   const struct agx_metal_compile_options opts = { .no_cprog = no_cprog, .samples = samples };
    const char *err = NULL;
    enum agx_metal_status status = agx_metal_compile(ctx, bitcode, size, &opts, sh, &err);
    glsl_type_singleton_decref();

@@ -827,6 +827,82 @@ namespace {
       }, 0, true);
    }
 
+   /* multisampling at SAMPLES (2 or 4): tri_vs_vb + tri_fs_colour draws a
+    * white lower-left triangle into a cleared multisample RGBA8 texture,
+    * StoreAndMultisampleResolve into a first texture; a second pass loads the
+    * samples, draws the upper-right triangle red and resolves (only) into a
+    * second. Off the diagonal: white / black, then white / red. On it, at 4
+    * samples (the standard positions, two samples on each side): the
+    * average, (128, 128, 128, 255) then (255, 128, 128, 255); one sample per
+    * pixel would give one side or the other. */
+   bool testRenderMSAA(unsigned samples) {
+      char name[32];
+      std::snprintf(name, sizeof(name), "render_msaa_%ux", samples);
+      auto d = colourTarget();
+      d.rasterSampleCount = samples;
+      Indium::VertexDescriptor vd;
+      vd.attributes[0] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::Float2, 0, 0 };
+      vd.attributes[1] = Indium::VertexAttributeDescriptor { Indium::VertexFormat::UChar4Normalized, 8, 0 };
+      vd.layouts[0] = Indium::VertexBufferLayoutDescriptor { 12, Indium::VertexStepFunction::PerVertex, 1 };
+      d.vertexDescriptor = vd;
+      auto state = renderPipeline("tri_vs_vb", "tri_fs_colour", d);
+      Indium::TextureDescriptor md =
+         Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, S, S, false);
+      md.textureType = Indium::TextureType::e2DMultisample;
+      md.sampleCount = samples;
+      md.usage = Indium::TextureUsage::RenderTarget;
+      md.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
+      auto ms = device->newTexture(md);
+      auto first = target(Indium::PixelFormat::RGBA8Unorm);
+      auto second = target(Indium::PixelFormat::RGBA8Unorm);
+      if (!state || !ms || !first || !second) {
+         std::printf("%s: setup failed (pipeline %d, multisample texture %d)\n", name, !!state, !!ms);
+         return false;
+      }
+      struct Vertex {
+         float x, y;
+         uint32_t rgba;
+      };
+      const uint32_t white = rgba(255, 255, 255, 255), red = rgba(255, 0, 0, 255);
+      const Vertex lower[3] = {{-1, -1, white}, {1, -1, white}, {-1, 1, white}};
+      const Vertex upper[3] = {{1, -1, red}, {-1, 1, red}, {1, 1, red}};
+
+      auto rp = pass(ms, Indium::LoadAction::Clear);
+      rp.colorAttachments[0].storeAction = Indium::StoreAction::StoreAndMultisampleResolve;
+      rp.colorAttachments[0].resolveTexture = first;
+      auto buffer = queue->commandBuffer();
+      auto one = buffer->renderCommandEncoder(rp);
+      if (!one)
+         return false;
+      one->setRenderPipelineState(state);
+      one->setVertexBytes(lower, sizeof(lower), 0);
+      one->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      one->endEncoding();
+      rp.colorAttachments[0].loadAction = Indium::LoadAction::Load;
+      rp.colorAttachments[0].storeAction = Indium::StoreAction::MultisampleResolve;
+      rp.colorAttachments[0].resolveTexture = second;
+      auto two = buffer->renderCommandEncoder(rp);
+      if (!two)
+         return false;
+      two->setRenderPipelineState(state);
+      two->setVertexBytes(upper, sizeof(upper), 0);
+      two->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+      two->endEncoding();
+      if (!run(buffer, name))
+         return false;
+
+      const bool diagonal = samples == 4;
+      std::string what = std::string(name) + " first resolve";
+      bool ok = checkTexels(what.c_str(), texels(first), [&](unsigned x, unsigned y) {
+         return x < y ? white : x > y ? rgba(0, 0, 0, 255) : rgba(128, 128, 128, 255);
+      }, 2, !diagonal);
+      what = std::string(name) + " second resolve";
+      ok = checkTexels(what.c_str(), texels(second), [&](unsigned x, unsigned y) {
+         return x < y ? white : x > y ? red : rgba(255, 128, 128, 255);
+      }, 2, !diagonal) && ok;
+      return ok;
+   }
+
    /* the blend colour: tri_vs + tri_fs_blend (1, 0.5, 0.25, 0.5) blended
     * BlendColor / Zero (alpha BlendAlpha / Zero) with setBlendColor(0.5, 1,
     * 0.5, 0.5): the covered texels (x < y) are (128, 128, 32, 64), the rest
@@ -1008,6 +1084,8 @@ int main(int argc, char **argv) {
          ok = testRenderMRT() && ok;
          ok = testRenderMRT4() && ok;
          ok = testRenderStencil() && ok;
+         ok = testRenderMSAA(4) && ok;
+         ok = testRenderMSAA(2) && ok;
       }
       triLibrary.reset();
    }

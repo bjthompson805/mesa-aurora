@@ -167,9 +167,10 @@ size_t Device::minimumLinearTextureAlignment(Indium::PixelFormat) const {
    return 0;
 }
 
-bool Device::supportsTextureSampleCount(uint32_t) const {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::supportsTextureSampleCount (textures)");
-   return false;
+/* the sample counts render pipelines take (agx_metal_render.h): 1, 2, 4;
+ * hk's M5 adds 8 (hk_physical_device.c:1136-1141), not carried here yet */
+bool Device::supportsTextureSampleCount(uint32_t sampleCount) const {
+   return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
 }
 
 uint64_t Device::currentAllocatedSize() const {
@@ -445,9 +446,10 @@ void Device::wakeupEventLoop() {
    _pollCondition.notify_all();
 }
 
-bool Device::supportsPixelFormatMSAA(Indium::PixelFormat, uint32_t) const {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::supportsPixelFormatMSAA (textures)");
-   return false;
+/* whether a texture of the format and sample count can be made; whether a
+ * pass takes it as an attachment is decided by its tile layout then */
+bool Device::supportsPixelFormatMSAA(Indium::PixelFormat format, uint32_t sampleCount) const {
+   return supportsTextureSampleCount(sampleCount) && agx_metal_pixel_format_handled(unsigned(format));
 }
 
 uint32_t Device::maxPerStageDescriptorSamplers() const {
@@ -510,24 +512,35 @@ Library::~Library() {
 }
 
 /* Function INDEX compiled, once: for its stage (functionType), and so every
- * function object and pipeline made of it shares the code. */
-Library::Compiled Library::compile(unsigned index) {
+ * function object and pipeline made of it shares the code. SAMPLES > 1: a
+ * fragment function's variant for that raster sample count, compiled when a
+ * pipeline first asks for it. */
+Library::Compiled Library::compile(unsigned index, unsigned samples) {
    std::lock_guard<std::mutex> lock(_compiledMutex);
-   if (!_compiled[index]) {
-      auto entry = std::make_unique<Compiled>();
+   const auto build = [&](unsigned n) {
+      Compiled entry;
       const void *bitcode;
       size_t size;
       agx_metal_library_bitcode(_parsed, index, &bitcode, &size);
       char *why = nullptr;
       auto shader = std::make_shared<CompiledShader>();
-      shader->shader = agx_metal_shader_compile(bitcode, size, false, &entry->stage, &why);
+      shader->shader = agx_metal_shader_compile(bitcode, size, false, n, &entry.stage, &why);
       if (shader->shader)
-         entry->shader = std::move(shader);
+         entry.shader = std::move(shader);
       else
-         entry->error = why ? why : "?";
+         entry.error = why ? why : "?";
       free(why);
-      _compiled[index] = std::move(entry);
+      return entry;
+   };
+   if (samples > 1) {
+      const auto key = std::make_pair(index, samples);
+      auto it = _variants.find(key);
+      if (it == _variants.end())
+         it = _variants.emplace(key, build(samples)).first;
+      return it->second;
    }
+   if (!_compiled[index])
+      _compiled[index] = std::make_unique<Compiled>(build(1));
    return *_compiled[index];
 }
 
@@ -559,7 +572,7 @@ std::shared_ptr<Indium::Function> Library::newFunction(const std::string &name) 
       }
       if (!compiled.shader)
          log("%s: %s", name.c_str(), error.c_str());
-      return std::make_shared<Function>(_device, shared_from_this(), name, type, compiled.shader, error);
+      return std::make_shared<Function>(_device, shared_from_this(), i, name, type, compiled.shader, error);
    }
    return nullptr;
 }
@@ -585,11 +598,24 @@ std::vector<std::string> Library::functionNames() const {
    return names;
 }
 
-Function::Function(std::shared_ptr<Device> device, std::shared_ptr<Library> library, const std::string &name,
-                   Indium::FunctionType type, std::shared_ptr<CompiledShader> compiled, const std::string &error)
-   : _device(std::move(device)), _library(std::move(library)), _type(type), _compiled(std::move(compiled)),
-     _error(error) {
+Function::Function(std::shared_ptr<Device> device, std::shared_ptr<Library> library, unsigned index,
+                   const std::string &name, Indium::FunctionType type,
+                   std::shared_ptr<CompiledShader> compiled, const std::string &error)
+   : _device(std::move(device)), _library(std::move(library)), _index(index), _type(type),
+     _compiled(std::move(compiled)), _error(error) {
    _name = name;
+}
+
+std::shared_ptr<CompiledShader> Function::compiledFor(unsigned samples, std::string *error) {
+   if (samples <= 1 || _type != Indium::FunctionType::Fragment) {
+      if (!_compiled && error)
+         *error = _error;
+      return _compiled;
+   }
+   Library::Compiled variant = _library->compile(_index, samples);
+   if (!variant.shader && error)
+      *error = variant.error;
+   return variant.shader;
 }
 
 std::shared_ptr<Indium::Device> Function::device() { return _device; }

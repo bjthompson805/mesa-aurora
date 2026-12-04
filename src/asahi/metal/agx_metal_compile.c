@@ -188,6 +188,7 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
    NIR_PASS(_, nir, agx_metal_lower_pbe_records);
    out->table_uniform = table;
    out->nr_vbos = nr_vbos;
+   out->samples = samples;
 
    /* hk's M5 key; the graphics stages without their constant programs
     * (hk_g17p_compile_vs_cprog / _fs_cprog) for now */

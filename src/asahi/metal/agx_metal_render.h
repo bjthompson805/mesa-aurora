@@ -13,7 +13,8 @@
  *
  * Handled: up to eight colour targets in the layouts the M5's tile programs
  * take (agx_g17p_rt0_tile_layout_supported, as Honeykrisp), an optional
- * Depth32Float and/or S8 stencil attachment, one sample, blend constants, any number of
+ * Depth32Float and/or S8 stencil attachment, 1, 2 or 4 samples with
+ * end-of-tile colour resolves, blend constants, any number of
  * draws, indexed or not, instanced. Anything else is refused with a reason,
  * never approximated.
  */
@@ -109,7 +110,7 @@ struct agx_metal_render_pipeline_desc {
    struct agx_metal_blend blend[AGX_METAL_MAX_COLOUR_TARGETS];
    enum pipe_format depth_format;  /* PIPE_FORMAT_NONE or Z32_FLOAT */
    bool stencil;                   /* an S8 stencil attachment */
-   unsigned samples;               /* 1 */
+   unsigned samples;               /* the raster sample count: 1, 2 or 4 */
 };
 
 struct agx_metal_render_pipeline;
@@ -132,7 +133,15 @@ void agx_metal_render_pipeline_draw_words(const struct agx_metal_render_pipeline
 /* --- passes ------------------------------------------------------------- */
 
 enum agx_metal_load { AGX_METAL_LOAD_DONT_CARE, AGX_METAL_LOAD, AGX_METAL_CLEAR };
-enum agx_metal_store { AGX_METAL_STORE_DONT_CARE, AGX_METAL_STORE };
+/* the end of a pass: store the attachment; resolve its samples into the
+ * resolve target (MTLStoreActionMultisampleResolve); or both
+ * (StoreAndMultisampleResolve) */
+enum agx_metal_store {
+   AGX_METAL_STORE_DONT_CARE,
+   AGX_METAL_STORE,
+   AGX_METAL_RESOLVE,
+   AGX_METAL_STORE_AND_RESOLVE,
+};
 
 struct agx_metal_attachment {
    const struct ail_layout *layout; /* NULL: none */
@@ -144,6 +153,12 @@ struct agx_metal_attachment {
    float clear_colour[4];
    float clear_depth;
    uint8_t clear_stencil;
+   /* the one-sample image a multisample colour attachment resolves into
+    * (store AGX_METAL_RESOLVE or AGX_METAL_STORE_AND_RESOLVE), of the same
+    * format */
+   const struct ail_layout *resolve_layout;
+   uint64_t resolve_base;
+   unsigned resolve_level, resolve_layer;
 };
 
 struct agx_metal_pass_desc {

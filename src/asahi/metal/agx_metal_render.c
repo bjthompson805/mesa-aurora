@@ -259,6 +259,10 @@ compile_part(struct agx_device *dev, void (*builder)(nir_builder *, const void *
       .secondary = true,
       .no_stop = !stop,
    };
+   /* 6802-6809: an M5 multisample epilog after preprocessing unrolls it,
+    * with the tile samples' native coverage operands */
+   if (builder == agx_nir_fs_epilog && nr_samples > 1)
+      NIR_PASS(_, b.shader, agx_nir_lower_g17p_tile_samples, nr_samples);
    if (b.shader->info.stage == MESA_SHADER_FRAGMENT) { /* 6838-6843 */
       backend_key.fs.cf_base = 0;
       if (b.shader->info.fs.uses_sample_shading)
@@ -287,6 +291,21 @@ pipe_blend(unsigned v)
    return v;
 }
 
+/* hk_default_sample_positions (hk_cmd_draw.c:9231-9245): the standard
+ * positions, prepacked as the PPP multisample control word. Whether Metal's
+ * default positions (getDefaultSamplePositions) are the same is not
+ * confirmed here: hk's are used (my choice) */
+static uint64_t
+default_sample_positions(unsigned nr_samples)
+{
+   switch (nr_samples) {
+   case 2: return 0x44cc;
+   case 4: return 0xeaa26e26;
+   case 8: return UINT64_C(0x1ffb71d3359db759);
+   default: return 0x88;
+   }
+}
+
 struct agx_metal_render_pipeline *
 agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
                                   const struct agx_metal_render_pipeline_desc *desc,
@@ -308,8 +327,16 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
       REFUSE("not a vertex function");
    if (!fs || fs->stage != MESA_SHADER_FRAGMENT)
       REFUSE("a render pipeline without a fragment function is not handled yet");
-   if (desc->samples > 1)
-      REFUSE("multisampling is not handled yet");
+   /* the raster sample count; the tile layout check below decides what the
+    * M5 takes with the formats (hk: 1, 2 and 4 in its layouts) */
+   const unsigned samples = MAX2(desc->samples, 1);
+   /* hk's M5 takes 8 as well (hk_physical_device.c:1136-1141), with the
+    * sample positions' high word in its root (11396-11397), which the draw
+    * words here do not carry yet */
+   if (samples != 1 && samples != 2 && samples != 4)
+      REFUSE("a sample count other than 1, 2 or 4");
+   if (desc->fs && desc->fs->samples != samples)
+      REFUSE("the fragment function was compiled for another sample count");
    if (desc->depth_format != PIPE_FORMAT_NONE && desc->depth_format != PIPE_FORMAT_Z32_FLOAT)
       REFUSE("depth formats other than Depth32Float are not handled yet");
    /* the colour targets: up to the last one given */
@@ -330,7 +357,7 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
     * caller's view format here */
    enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {0};
    memcpy(formats, desc->colour_formats, nr_targets * sizeof(formats[0]));
-   p->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, 1, false,
+   p->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, samples, false,
                                                  AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
    if (agx_tilebuffer_spills(&p->tib))
       REFUSE("spilled render targets are not handled yet");
@@ -426,8 +453,9 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
    struct agx_fs_epilog_key epilog_key;
    memset(&epilog_key, 0, sizeof(epilog_key));
    epilog_key.link = fs->epilog;
-   epilog_key.nr_samples = 1;
-   epilog_key.api_sample_mask = 1; /* 10416-10418: all samples, at one */
+   epilog_key.nr_samples = samples;
+   /* 10416-10418: Metal's sample mask is all samples */
+   epilog_key.api_sample_mask = BITFIELD_MASK(samples);
    agx_fs_epilog_apply_device_policy(CHIP, &epilog_key); /* 10511 */
    for (unsigned rt = 0; rt < 8; ++rt) /* 10542-10546: identity */
       epilog_key.remap[rt] = rt;
@@ -474,7 +502,7 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
                                               PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
       };
    }
-   if (!compile_part(dev, agx_nir_fs_epilog, &epilog_key, true, true, 1, &epilog))
+   if (!compile_part(dev, agx_nir_fs_epilog, &epilog_key, true, true, samples, &epilog))
       REFUSE("fragment epilog compile failed");
    if (!agx_fast_link(&p->linked_fs, dev, true, (struct agx_shader_part *)&fs->part,
                       NULL, &epilog, 0, NULL))
@@ -538,11 +566,11 @@ agx_metal_render_pipeline_draw_words(const struct agx_metal_render_pipeline *p, 
    memcpy(m + AGX_METAL_CONSTANT_DATA_OFFSET, &constants_va, 8);
    /* the draw words hk keeps in its root (hk_cmd_draw.c:11072-11172,
     * 11331-11400): no epilog discard nor read-only early reject
-    * (11159-11160); all samples (my choice: Metal's default); one-sample
-    * positions (11371-11399, 9233-9238); the provoking vertex (11339); the
-    * varyings' UVS indices, one byte per slot (6558-6570) */
+    * (11159-11160); all samples (my choice: Metal's default); the standard
+    * sample positions (11371-11399, 9233-9238); the provoking vertex (11339);
+    * the varyings' UVS indices, one byte per slot (6558-6570) */
    const uint16_t no_epilog_discard = UINT16_MAX, api_sample_mask = 0xffff;
-   const uint32_t sample_positions = 0x88;
+   const uint32_t sample_positions = (uint32_t)default_sample_positions(p->tib.nr_samples);
    const uint16_t provoking = p->provoking;
    memcpy(m + AGX_METAL_DRAW_NO_EPILOG_DISCARD, &no_epilog_discard, 2);
    memcpy(m + AGX_METAL_DRAW_API_SAMPLE_MASK, &api_sample_mask, 2);
@@ -612,21 +640,30 @@ alloc_upload(const struct agx_metal_allocator *alloc, enum agx_metal_mem_kind ki
    return va;
 }
 
-/* The end-of-tile PBE of a one-level 2D colour attachment: hk_image_view.c
- * pack_pbe (448-755) for HK_DESC_USAGE_BG_EOT, one sample, one layer. */
+/* The end-of-tile PBE of a one-level 2D colour attachment (or, with
+ * RESOLVE, of its resolve target): hk_image_view.c pack_pbe (448-755) for
+ * HK_DESC_USAGE_BG_EOT, one layer. */
 static bool
-pack_eot_pbe(const struct agx_metal_attachment *att, struct hk_native_pbe_descriptor *out)
+pack_eot_pbe(const struct agx_metal_attachment *att, bool resolve,
+             struct hk_native_pbe_descriptor *out)
 {
    const unsigned generation = agx_chip_descriptor_generation(CHIP);
    if (!hk_native_pbe_hardware_supported(generation)) /* 457 */
       return false;
-   const struct ail_layout *layout = att->layout;
+   const struct ail_layout *layout = resolve ? att->resolve_layout : att->layout;
+   const uint64_t base = resolve ? att->resolve_base : att->base;
+   const unsigned level = resolve ? att->resolve_level : att->level;
+   const unsigned layer = resolve ? att->resolve_layer : att->layer;
    enum pipe_format p_format = util_format_linear(att->format); /* 483-484 */
    p_format = agx_rt0_pbe_format(CHIP, p_format);                  /* 486-488 */
    const struct util_format_description *desc = util_format_description(p_format);
+   const bool msaa = layout->sample_count_sa > 1; /* 494 */
 
    struct AGX_PBE cfg = {AGX_PBE_header};
-   cfg.dimension = AGX_TEXTURE_DIMENSION_2D; /* 510-512: BG/EOT, one layer */
+   /* 57-71, 510-512: BG/EOT, one layer */
+   cfg.dimension = msaa ? AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED : AGX_TEXTURE_DIMENSION_2D;
+   if (msaa) /* 681-682 */
+      cfg.samples = agx_translate_sample_count(layout->sample_count_sa);
    cfg.layout = agx_translate_layout(layout->tiling);
    cfg.channels = ail_pixel_format[p_format].channels;
    cfg.type = ail_pixel_format[p_format].type;
@@ -642,16 +679,16 @@ pack_eot_pbe(const struct agx_metal_attachment *att, struct hk_native_pbe_descri
          cfg.swizzle_a = i;
    }
    cfg.unk_mipmapped = layout->levels > 1;                          /* 589 */
-   cfg.buffer = att->base + ail_get_layer_offset_B(layout, att->layer); /* 643 */
+   cfg.buffer = base + ail_get_layer_offset_B(layout, layer); /* 643 */
    cfg.width = layout->width_px;
    cfg.height = layout->height_px;
-   cfg.level = att->level;
+   cfg.level = level;
    cfg.layers = 1;
    cfg.levels = layout->levels; /* 665 */
    if (layout->tiling == AIL_TILING_LINEAR) {
       if (layout->levels != 1)
          return false;
-      cfg.stride = ail_get_linear_stride_B(layout, att->level) - 4; /* 667-669 */
+      cfg.stride = ail_get_linear_stride_B(layout, level) - 4; /* 667-669 */
    } else if (layout->tiling == AIL_TILING_INTERCHANGE) {
       return false;
    } else {
@@ -671,7 +708,11 @@ pack_background(const struct agx_metal_attachment *att, struct hk_native_texture
    const enum pipe_format format = att->format;
    const struct util_format_description *desc = util_format_description(format);
    struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
-   cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+   const bool msaa = layout->sample_count_sa > 1;
+   cfg.dimension = msaa ? AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED /* 66-71 */
+                        : AGX_TEXTURE_DIMENSION_2D;
+   if (msaa) /* 426-428 */
+      cfg.samples = agx_translate_sample_count(layout->sample_count_sa);
    cfg.layout = agx_translate_layout(layout->tiling);
    cfg.channels = ail_pixel_format[format].channels;
    cfg.type = ail_pixel_format[format].type;
@@ -703,7 +744,8 @@ pack_background(const struct agx_metal_attachment *att, struct hk_native_texture
 static bool
 finish_tile_program(struct agx_metal_pass *pass, const struct agx_bg_eot_shader *shader,
                     const struct agx_tilebuffer_layout *tib, struct agx3_ioto_uniform_range *ranges,
-                    unsigned count, bool store, struct tile_program *out, const char **why)
+                    unsigned count, bool store, bool ms_load, struct tile_program *out,
+                    const char **why)
 {
    const struct agx_metal_allocator *alloc = pass->alloc;
    size_t capacity;
@@ -736,26 +778,72 @@ finish_tile_program(struct agx_metal_pass *pass, const struct agx_bg_eot_shader 
       .usc = program_va,
       .primary_storage_B = desc.scratch_size,
       .staging_storage_B = desc.compiler_d,
-      .rsrc_spec = store ? 0 : UINT64_C(0xffff800000000040), /* one sample */
+      /* 2670-2672 (2409-2411 for several targets): a multisample load
+       * takes the other resource specification */
+      .rsrc_spec = store ? 0 : ms_load ? UINT64_C(0xffff800000000000)
+                                       : UINT64_C(0xffff800000000040),
    };
    return true;
 fail:
    return false;
 }
 
+static bool
+has_resolve(const struct agx_metal_attachment *att)
+{
+   return att->store == AGX_METAL_RESOLVE || att->store == AGX_METAL_STORE_AND_RESOLVE;
+}
+
+/* A colour resolve the end of tile can do: hk resolves AVERAGE there for the
+ * formats hk_agx3_format_needs_shader_resolve (hk_agx3_ioto_program_core.c:
+ * 134-148) leaves out, 32-bit float and RGB9E5, whose tile words do not
+ * average; those, and integer formats (hk's SAMPLE_ZERO, 2240-2246), hk
+ * resolves after the pass, which is not written here yet. The resolve
+ * target: one sample, the attachment's format. */
+static bool
+eot_resolve_supported(const struct agx_metal_attachment *att)
+{
+   const enum pipe_format format = att->format;
+   if (util_format_is_pure_integer(format) || format == PIPE_FORMAT_R9G9B9E5_FLOAT ||
+       (util_format_is_float(format) &&
+        util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, 0) == 32))
+      return false;
+   return att->layout->sample_count_sa > 1 && att->resolve_layout &&
+      att->resolve_layout->sample_count_sa == 1 && att->resolve_layout->format == att->layout->format;
+}
+
 /* The clear, load or store program of a render with several colour
- * targets: hk_build_m5_mrt_bg_eot (hk_cmd_draw.c:2214-2433), one sample, no
- * resolve. OPS: each target's operation (AGX_BG_EOT_NONE where there is no
- * attachment). */
+ * targets: hk_build_m5_mrt_bg_eot (hk_cmd_draw.c:2214-2433). OPS: each
+ * target's operation (AGX_BG_EOT_NONE where there is no attachment). FINAL:
+ * the pass's last end of tile, which resolves; a partial one keeps the
+ * samples for the reload (2233, 2271-2272). */
 static bool
 build_mrt_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
-                       unsigned count, bool store, struct tile_program *out, const char **why)
+                       unsigned count, bool store, bool final, struct tile_program *out,
+                       const char **why)
 {
    const struct agx_metal_allocator *alloc = pass->alloc;
    struct agx_bg_eot_key key;
    memset(&key, 0, sizeof(key));
    key.tib = pass->tib;
    key.tib.layered = false;
+   /* 2233-2250: the end of tile resolves when every target resolves, only
+    * (my choice: STORE_AND_RESOLVE, which hk resolves after the pass,
+    * refused like any resolve hk does not do at the end of tile) */
+   bool resolving = false;
+   if (store && final) {
+      bool all = true;
+      for (unsigned rt = 0; rt < count; ++rt) {
+         const struct agx_metal_attachment *att = &pass->desc.colour[rt];
+         if (!att->layout)
+            continue;
+         resolving |= has_resolve(att);
+         all &= att->store == AGX_METAL_RESOLVE && eot_resolve_supported(att);
+      }
+      if (resolving && !all)
+         REFUSE("a multi-target resolve the end of tile does not do (hk resolves it after "
+                "the pass): not handled yet");
+   }
    unsigned active[AGX_METAL_MAX_COLOUR_TARGETS], active_count = 0;
    bool loads = false, clears = false;
    for (unsigned rt = 0; rt < count; ++rt) {
@@ -769,6 +857,7 @@ build_mrt_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *op
       clears |= ops[rt] == AGX_BG_CLEAR;
    }
    key.mixed_mrt = true;                    /* 2287 */
+   key.multisample_store = store && !resolving && key.tib.nr_samples > 1; /* 2288 */
    const unsigned clear_base = loads ? 8 : 4; /* 2289-2291 */
    if (clears)
       key.reserved_preamble = clear_base + 8 * count;
@@ -786,8 +875,13 @@ build_mrt_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *op
       struct hk_native_pbe_descriptor descriptors[AGX_METAL_MAX_COLOUR_TARGETS];
       uint64_t arguments[1 + AGX_METAL_MAX_COLOUR_TARGETS] = {0};
       for (unsigned i = 0; i < active_count; ++i) {
-         if (!pack_eot_pbe(&pass->desc.colour[active[i]], &descriptors[i]))
+         const struct agx_metal_attachment *att = &pass->desc.colour[active[i]];
+         if (!pack_eot_pbe(att, resolving, &descriptors[i]))
             REFUSE("end-of-tile PBE refused");
+         /* 2318-2321: an sRGB resolve averages linear values (Vulkan's
+          * default; that Metal resolves sRGB the same way is my reading) */
+         if (resolving && util_format_is_srgb(att->format))
+            ((uint8_t *)&descriptors[i])[15] |= 0x20;
          arguments[1 + i] = agx_tilebuffer_offset_B(&key.tib, active[i]);
       }
       arguments[0] = alloc_upload(alloc, AGX_METAL_MEM_DATA, descriptors,
@@ -831,7 +925,8 @@ build_mrt_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *op
          ranges[range_count++] = (struct agx3_ioto_uniform_range){clear_base, 8 * count, table};
       }
    }
-   return finish_tile_program(pass, shader, &key.tib, ranges, range_count, store, out, why);
+   return finish_tile_program(pass, shader, &key.tib, ranges, range_count, store,
+                              loads && key.tib.nr_samples > 1, out, why);
 fail:
    return false;
 }
@@ -842,7 +937,7 @@ fail:
  * go to build_mrt_tile_program (2509-2515). */
 static bool
 build_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
-                   bool store, struct tile_program *out, const char **why)
+                   bool store, bool final, struct tile_program *out, const char **why)
 {
    const struct agx_metal_allocator *alloc = pass->alloc;
    /* the targets in the tile (agx_tilebuffer_compact's count, 2507-2509),
@@ -855,9 +950,13 @@ build_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
          logical = rt;
       }
    }
-   if (present > 1)
-      return build_mrt_tile_program(pass, ops, count, store, out, why);
+   /* 2509-2515: several targets, wide multisample samples, or a resolve the
+    * RT0 program does not take go to the multi-target program */
    const struct agx_metal_attachment *att = &pass->desc.colour[logical];
+   if (present > 1 || (pass->tib.nr_samples > 1 && pass->tib.sample_size_B > 8) ||
+       (present == 1 && has_resolve(att) &&
+        agx_g17p_mrt_eot_selector(att->format) != 0x75))
+      return build_mrt_tile_program(pass, ops, count, store, final, out, why);
    const enum agx_bg_eot_op op = ops[logical];
    if (!present || op == AGX_BG_EOT_NONE)
       REFUSE("a tile program that touches no colour target is not handled yet");
@@ -869,11 +968,27 @@ build_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
    if (op == AGX_BG_CLEAR) /* 2571-2572 */
       key.reserved_preamble = AGX3_G17P_RT0_CLEAR_PUSH_HALFS;
 
+   const bool multisample = /* 2536-2539 */
+      (key.tib.nr_samples == 2 && key.tib.tile_size == 32 * 32) ||
+      (key.tib.nr_samples == 4 && key.tib.tile_size == 32 * 16) ||
+      (key.tib.nr_samples == 8 && key.tib.tile_size == 16 * 16);
    const bool single_sample = key.tib.nr_samples == 1 && key.tib.tile_size == 32 * 32;
    const bool sample_stride = key.tib.sample_size_B == 8 ||
       (single_sample && key.tib.sample_size_B == 16);
-   if (!sample_stride || !single_sample || agx_tilebuffer_offset_B(&key.tib, 0))
+   if (!sample_stride || (!single_sample && !multisample) ||
+       agx_tilebuffer_offset_B(&key.tib, 0))
       REFUSE("tilebuffer outside hk's M5 RT0 profile (2538-2560)");
+   /* 2546-2567: the final end of tile resolves (AVERAGE), keeping the
+    * samples too when the attachment is stored; every other one keeps them.
+    * DONT_CARE stores (pass_begin's choice). */
+   const bool final_resolve = store && final && has_resolve(att);
+   const bool store_source = att->store != AGX_METAL_RESOLVE;
+   if (final_resolve && (!multisample || !eot_resolve_supported(att)))
+      REFUSE("a colour resolve the end of tile does not do (hk resolves it after the pass): "
+             "not handled yet");
+   if (multisample)
+      key.multisample_store = store && (!final_resolve || store_source);
+   key.m5_store_and_resolve = final_resolve && store_source;
    struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&pass->ctx->bg_eot, &key);
    if (!shader || !shader->info.nr_gprs || !shader->info.agx3_staging_known ||
        shader->info.scratch_size || shader->info.has_preamble) /* 2574-2576 */
@@ -882,17 +997,27 @@ build_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
    struct agx3_ioto_uniform_range ranges[2];
    unsigned range_count = 1;
    if (store) {
-      /* 2587-2610: the PBE (32-byte aligned), the table {pbe, 0} */
-      struct hk_native_pbe_descriptor pbe;
-      if (!pack_eot_pbe(att, &pbe))
+      /* 2581-2610: the PBEs (32-byte aligned): the stored image (the
+       * resolve target for a resolve only), then the resolve target when
+       * both; the table {pbe, 0, pbe + 32} */
+      struct hk_native_pbe_descriptor pbes[2];
+      const bool both = key.m5_store_and_resolve;
+      if (!pack_eot_pbe(att, final_resolve && !store_source, &pbes[0]) ||
+          (both && !pack_eot_pbe(att, true, &pbes[1])))
          REFUSE("end-of-tile PBE refused");
-      const uint64_t pbe_va = alloc_upload(alloc, AGX_METAL_MEM_DATA, &pbe, sizeof(pbe), 32);
-      const uint64_t arguments[] = {pbe_va, 0};
+      /* 2593-2596: an sRGB resolve averages linear values (Vulkan's
+       * default; that Metal resolves sRGB the same way is my reading) */
+      if (final_resolve && util_format_is_srgb(att->format))
+         ((uint8_t *)&pbes[both ? 1 : 0])[15] |= 0x20;
+      const unsigned nr_pbes = both ? 2 : 1;
+      const uint64_t pbe_va =
+         alloc_upload(alloc, AGX_METAL_MEM_DATA, pbes, nr_pbes * sizeof(pbes[0]), 32);
+      const uint64_t arguments[] = {pbe_va, 0, pbe_va + sizeof(pbes[0])};
       const uint64_t table =
-         pbe_va ? alloc_upload(alloc, AGX_METAL_MEM_DATA, arguments, sizeof(arguments), 16) : 0;
+         pbe_va ? alloc_upload(alloc, AGX_METAL_MEM_DATA, arguments, (both ? 3 : 2) * 8, 16) : 0;
       if (!table)
          REFUSE("out of memory");
-      ranges[0] = (struct agx3_ioto_uniform_range){0, 6, table};
+      ranges[0] = (struct agx3_ioto_uniform_range){0, both ? 12 : 6, table};
    } else if (op == AGX_BG_CLEAR) {
       /* 2611-2621: the clear colour at halves 4..11 */
       if (shader->info.push_count != AGX3_G17P_RT0_CLEAR_PUSH_HALFS || shader->info.uses_txf)
@@ -920,7 +1045,8 @@ build_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
       ranges[1] = (struct agx3_ioto_uniform_range){4, 4, table + 8};
       range_count = 2;
    }
-   return finish_tile_program(pass, shader, &key.tib, ranges, range_count, store, out, why);
+   return finish_tile_program(pass, shader, &key.tib, ranges, range_count, store,
+                              multisample && op == AGX_BG_LOAD, out, why);
 fail:
    return false;
 }
@@ -957,14 +1083,25 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
    util_dynarray_init(&pass->scissors, NULL);
    util_dynarray_init(&pass->depth_biases, NULL);
 
+   /* every attachment has the pass's sample count (Metal's rule for a
+    * render pass); a resolve target one sample */
    enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {0};
-   unsigned nr_targets = 0;
+   unsigned nr_targets = 0, samples = 0;
    for (unsigned rt = 0; rt < AGX_METAL_MAX_COLOUR_TARGETS; ++rt) {
       const struct agx_metal_attachment *colour = &desc->colour[rt];
       if (!colour->layout)
          continue;
-      if (colour->layout->sample_count_sa != 1)
-         REFUSE("multisampled attachments are not handled yet");
+      if (samples && colour->layout->sample_count_sa != samples)
+         REFUSE("colour attachments of different sample counts");
+      samples = colour->layout->sample_count_sa;
+      if (has_resolve(colour) && (samples == 1 || !colour->resolve_layout))
+         REFUSE("a resolve of a one-sample attachment or without a resolve target");
+      if (has_resolve(colour) &&
+          (colour->resolve_layout->sample_count_sa != 1 ||
+           colour->resolve_layout->format != colour->layout->format ||
+           u_minify(colour->resolve_layout->width_px, colour->resolve_level) < desc->width ||
+           u_minify(colour->resolve_layout->height_px, colour->resolve_level) < desc->height))
+         REFUSE("a resolve target that is not a one-sample image of the format and size");
       formats[rt] = colour->format;
       nr_targets = rt + 1;
    }
@@ -972,15 +1109,19 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
       REFUSE("a pass without a colour attachment is not handled yet");
    if (desc->depth.layout && desc->depth.format != PIPE_FORMAT_Z32_FLOAT)
       REFUSE("depth formats other than Depth32Float are not handled yet");
-   if (desc->stencil.layout && (desc->stencil.layout->format != PIPE_FORMAT_S8_UINT ||
-                                desc->stencil.layout->sample_count_sa != 1))
-      REFUSE("a stencil attachment other than a one-sample S8 plane");
+   if (desc->stencil.layout && desc->stencil.layout->format != PIPE_FORMAT_S8_UINT)
+      REFUSE("a stencil attachment other than an S8 plane");
+   if ((desc->depth.layout && desc->depth.layout->sample_count_sa != samples) ||
+       (desc->stencil.layout && desc->stencil.layout->sample_count_sa != samples))
+      REFUSE("a depth or stencil attachment of another sample count");
+   if (has_resolve(&desc->depth) || has_resolve(&desc->stencil))
+      REFUSE("depth and stencil resolves are not handled yet");
    if (!desc->width || !desc->height)
       REFUSE("empty render area");
 
    /* hk_tilebuffer_layout's M5 branch (hk_cmd_draw.c:3516-3548), checked
     * against the tile layouts the M5's tile programs take (4695) */
-   pass->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, 1, false,
+   pass->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, samples, false,
                                                     AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
    if (agx_tilebuffer_spills(&pass->tib) || !agx_g17p_rt0_tile_layout_supported(&pass->tib))
       REFUSE("colour attachments outside the M5's tile layouts");
@@ -1000,11 +1141,19 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
       eot_ops[rt] = AGX_EOT_STORE;
       reload_ops[rt] = AGX_BG_LOAD;
    }
-   if (!build_tile_program(pass, bg_ops, false, &pass->bg, why) ||
-       !build_tile_program(pass, eot_ops, true, &pass->eot, why) ||
-       !build_tile_program(pass, reload_ops, false, &pass->partial_bg, why))
+   bool resolves = false;
+   for (unsigned rt = 0; rt < nr_targets; ++rt)
+      resolves |= desc->colour[rt].layout && has_resolve(&desc->colour[rt]);
+   /* a partial end of tile keeps the samples for the reload; the final one
+    * resolves (hk_build_m5_bg_eot partial_render, 2546-2567) */
+   if (!build_tile_program(pass, bg_ops, false, true, &pass->bg, why) ||
+       !build_tile_program(pass, eot_ops, true, true, &pass->eot, why) ||
+       !build_tile_program(pass, reload_ops, false, false, &pass->partial_bg, why))
       goto fail;
-   pass->partial_eot = pass->eot;
+   if (!resolves)
+      pass->partial_eot = pass->eot;
+   else if (!build_tile_program(pass, eot_ops, true, false, &pass->partial_eot, why))
+      goto fail;
 
    /* hk_cs_init_graphics (hk_cmd_buffer.c:4463-4541): the barrier, then the
     * HAL300 depth/stencil and W clamp / cull 2 PPP state */
@@ -1246,6 +1395,8 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
    }
    if (!formats_match)
       REFUSE("the pipeline's attachment formats differ from the pass's");
+   if (p->tib.nr_samples != pass->tib.nr_samples)
+      REFUSE("the pipeline's sample count differs from the pass's");
    if (d->index_size && d->index_size != 2 && d->index_size != 4)
       REFUSE("index size");
    if (!d->instance_count)
@@ -1801,7 +1952,9 @@ agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
    agx_tilebuffer_set_drm_cmd(&cmd, tib);
    cmd.samples = MAX2(tib->nr_samples, 1);
    cmd.layers = 1;
-   cmd.ppp_multisamplectl = 0x88;
+   /* hk_queue.c:328 with the first draw's word, the standard positions of
+    * the sample count (hk_cmd_buffer.c:4794-4795 without a draw) */
+   cmd.ppp_multisamplectl = default_sample_positions(cmd.samples);
    cmd.sample_size_B = tib->sample_size_B;
    const float tan_60 = 1.732051f; /* 331-333 */
    cmd.isp_merge_upper_x = fui(tan_60 / cmd.width_px);

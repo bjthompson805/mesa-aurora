@@ -42,12 +42,14 @@ extern "C" {
 enum agx_metal_image_type {
    AGX_METAL_IMAGE_2D,
    AGX_METAL_IMAGE_2D_ARRAY,
+   AGX_METAL_IMAGE_2D_MULTISAMPLE, /* samples 2, 4 or 8 */
 };
 
 struct agx_metal_image_info {
    unsigned pixel_format; /* MTLPixelFormat */
    enum agx_metal_image_type type;
    uint32_t width, height, layers, levels;
+   uint32_t samples; /* 0 or 1, or 2/4/8 for AGX_METAL_IMAGE_2D_MULTISAMPLE */
    /* MTLTextureSwizzle per channel (zero 0, one 1, red 2 .. alpha 5) */
    uint8_t swizzle[4];
 };
@@ -69,6 +71,8 @@ const struct ail_layout *agx_metal_image_stencil_layout(const struct agx_metal_i
                                                         uint64_t *offset_B);
 /* whether plane 0 is a depth plane */
 bool agx_metal_image_has_depth(const struct agx_metal_image *image);
+/* the sample count (1 for a single-sample image) */
+unsigned agx_metal_image_samples(const struct agx_metal_image *image);
 /* an MTLPixelFormat's pipe format, PIPE_FORMAT_NONE (0) when not handled */
 unsigned agx_metal_pixel_format_to_pipe(unsigned pixel_format);
 

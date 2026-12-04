@@ -107,9 +107,10 @@ enum agx_metal_stage {
 /* agx_metal_compile of one function's AIR module (thread-safe). The shader
  * is heap-allocated (agx_metal_shader_free). On failure NULL, *why a
  * malloc'd message (free it) and *stage what the module is, when known.
- * NO_CPROG: a kernel without its native constant program. */
+ * NO_CPROG: a kernel without its native constant program. SAMPLES: the
+ * raster sample count a fragment function is compiled for (0 or 1: one). */
 struct agx_metal_shader *agx_metal_shader_compile(const void *bitcode, size_t size,
-                                                  bool no_cprog,
+                                                  bool no_cprog, unsigned samples,
                                                   enum agx_metal_stage *stage,
                                                   char **why);
 void agx_metal_shader_free(struct agx_metal_shader *shader);

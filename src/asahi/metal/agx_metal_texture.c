@@ -139,6 +139,12 @@ agx_metal_image_has_depth(const struct agx_metal_image *image)
    return util_format_has_depth(util_format_description(image->format));
 }
 
+unsigned
+agx_metal_image_samples(const struct agx_metal_image *image)
+{
+   return MAX2(image->layout.sample_count_sa, 1);
+}
+
 /* MTLTextureSwizzle -> pipe_swizzle, as hk_image_view.c vk_swizzle_to_pipe
  * (103-122) maps Vulkan's */
 static bool
@@ -169,8 +175,18 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
       *why = "pixel format not handled";
       return NULL;
    }
-   if (info->type != AGX_METAL_IMAGE_2D && info->type != AGX_METAL_IMAGE_2D_ARRAY) {
+   if (info->type != AGX_METAL_IMAGE_2D && info->type != AGX_METAL_IMAGE_2D_ARRAY &&
+       info->type != AGX_METAL_IMAGE_2D_MULTISAMPLE) {
       *why = "texture type not handled";
+      return NULL;
+   }
+   /* a multisample image: 2, 4 or 8 samples (hk's sampleCounts), one level
+    * and layer; every other image one sample */
+   const unsigned samples = MAX2(info->samples, 1);
+   if (info->type == AGX_METAL_IMAGE_2D_MULTISAMPLE
+          ? (samples != 2 && samples != 4 && samples != 8) || info->levels != 1
+          : samples != 1) {
+      *why = "sample count out of range for the texture type";
       return NULL;
    }
    /* hk's limits (hk_physical_device.c:1188 maxImageDimension2D, 1196
@@ -217,7 +233,7 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
       .height_px = info->height,
       .depth_px = info->layers,
       .levels = info->levels,
-      .sample_count_sa = 1,
+      .sample_count_sa = samples,
       .writeable_image = true,
       .renderable = true,
    };
@@ -281,9 +297,14 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, void *
    util_format_compose_swizzles(format_swizzle, image->swizzle, out_swizzle);
 
    struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
-   /* translate_image_view_type (57-101): 2D or 2D array, one sample */
+   /* translate_image_view_type (57-101): 2D, 2D array or 2D multisampled,
+    * with the sample count (426-428) */
    cfg.dimension = image->type == AGX_METAL_IMAGE_2D_ARRAY ? AGX_TEXTURE_DIMENSION_2D_ARRAY
-                                                           : AGX_TEXTURE_DIMENSION_2D;
+                   : image->type == AGX_METAL_IMAGE_2D_MULTISAMPLE
+                      ? AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED
+                      : AGX_TEXTURE_DIMENSION_2D;
+   if (layout->sample_count_sa > 1)
+      cfg.samples = agx_translate_sample_count(layout->sample_count_sa);
    cfg.layout = agx_translate_layout(layout->tiling);           /* 324 */
    cfg.channels = ail_pixel_format[p_format].channels;          /* 325 */
    cfg.type = ail_pixel_format[p_format].type;                  /* 326 */

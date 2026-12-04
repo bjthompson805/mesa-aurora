@@ -58,11 +58,20 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
       INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState without a compiled fragment function");
       return nullptr;
    }
-   if (!d.rasterizationEnabled || d.rasterSampleCount > 1 || d.alphaToCoverageEnabled ||
+   if (!d.rasterizationEnabled || d.alphaToCoverageEnabled ||
        d.alphaToOneEnabled || d.vertexLinkedFunctions || d.fragmentLinkedFunctions ||
        !d.binaryArchives.empty()) {
-      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with rasterization off, multisampling, "
+      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with rasterization off, "
                                  "alpha to coverage/one, linked functions or archives");
+      return nullptr;
+   }
+   /* the fragment function compiled for the raster sample count */
+   const unsigned samples = unsigned(std::max<size_t>(d.rasterSampleCount, 1));
+   std::string fsError;
+   std::shared_ptr<CompiledShader> fsCompiled = fsFunction->compiledFor(samples, &fsError);
+   if (!fsCompiled) {
+      log("newRenderPipelineState: the fragment function at %u samples: %s", samples,
+          fsError.c_str());
       return nullptr;
    }
    /* the stencil attachment: Stencil8 or Depth32Float_Stencil8's stencil */
@@ -76,8 +85,8 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
 
    struct agx_metal_render_pipeline_desc desc {};
    desc.vs = vsFunction->compiled()->shader;
-   desc.fs = fsFunction->compiled()->shader;
-   desc.samples = 1;
+   desc.fs = fsCompiled->shader;
+   desc.samples = samples;
 
    /* the colour targets, by Metal index (the render API checks the layout
     * against the M5's tile programs) */
@@ -166,8 +175,7 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
       log("newRenderPipelineState: %s", why);
       return nullptr;
    }
-   return std::make_shared<RenderPipelineState>(device, vsFunction->compiled(), fsFunction->compiled(),
-                                                pipeline);
+   return std::make_shared<RenderPipelineState>(device, vsFunction->compiled(), fsCompiled, pipeline);
 }
 
 DepthStencilState::DepthStencilState(std::shared_ptr<Device> device, const Indium::DepthStencilDescriptor &descriptor)
@@ -246,10 +254,23 @@ bool RenderCommandEncoder::init() {
          log("renderCommandEncoder: colour attachment %zu is not a texture of this device", i);
          return false;
       }
-      if (ca.resolveTexture || ca.storeAction == Indium::StoreAction::MultisampleResolve ||
-          ca.storeAction == Indium::StoreAction::StoreAndMultisampleResolve || ca.slice || ca.depthPlane) {
-         INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with resolves or other slices");
+      if (ca.slice || ca.depthPlane) {
+         INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with other slices");
          return false;
+      }
+      /* a resolve: the store action asks for it, of the resolve texture
+       * (Metal's MTLRenderPassAttachmentDescriptor); one set later
+       * (setColorStoreAction, store action Unknown) is not handled */
+      const bool resolve = ca.storeAction == Indium::StoreAction::MultisampleResolve ||
+                           ca.storeAction == Indium::StoreAction::StoreAndMultisampleResolve;
+      std::shared_ptr<Texture> resolveTexture;
+      if (resolve) {
+         resolveTexture = std::dynamic_pointer_cast<Texture>(ca.resolveTexture);
+         if (!resolveTexture || ca.resolveSlice || ca.resolveDepthPlane) {
+            log("renderCommandEncoder: colour attachment %zu resolves without a resolve "
+                "texture of this device, or into another slice", i);
+            return false;
+         }
       }
       struct agx_metal_attachment &att = pass.colour[i];
       att.layout = agx_metal_image_layout(colour->image());
@@ -258,9 +279,19 @@ bool RenderCommandEncoder::init() {
       att.layer = 0;
       att.format = (enum pipe_format)agx_metal_image_pipe_format(colour->image());
       /* Load loads; Clear, DontCare and Default clear (a defined start, my
-       * choice); the end of tile always stores */
+       * choice); the end of tile always stores, except a resolve only */
       att.load = ca.loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
-      att.store = AGX_METAL_STORE;
+      att.store = ca.storeAction == Indium::StoreAction::MultisampleResolve ? AGX_METAL_RESOLVE
+                  : ca.storeAction == Indium::StoreAction::StoreAndMultisampleResolve
+                     ? AGX_METAL_STORE_AND_RESOLVE
+                     : AGX_METAL_STORE;
+      if (resolveTexture) {
+         att.resolve_layout = agx_metal_image_layout(resolveTexture->image());
+         att.resolve_base = resolveTexture->va();
+         att.resolve_level = unsigned(ca.resolveLevel);
+         att.resolve_layer = 0;
+         _retained.push_back(resolveTexture);
+      }
       att.clear_colour[0] = float(ca.clearColor.red);
       att.clear_colour[1] = float(ca.clearColor.green);
       att.clear_colour[2] = float(ca.clearColor.blue);
