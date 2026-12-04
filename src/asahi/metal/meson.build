@@ -19,3 +19,11 @@ executable('air_agx', files('air_agx.c'),
   dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h],
   link_with : [libasahi_metal, libasahi_compiler, libasahi_lib, libasahi_layout],
   build_by_default : false)
+
+# one Metal kernel on the M5 through agxdrm (the first end-to-end check)
+executable('metal_run', files('metal_run.c'),
+  include_directories : [inc_include, inc_src, libasahi_lib_includes],
+  dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h,
+                  idep_libagx, idep_libagx_shaders_h, idep_agx_pack, dep_libdrm],
+  link_with : [libasahi_metal, libasahi_compiler, libasahi_lib, libasahi_layout],
+  build_by_default : false)
