@@ -417,3 +417,34 @@ agx_metal_lower_table_uniform(nir_shader *nir, unsigned uniform)
    return nir_shader_intrinsics_pass(nir, lower_table_uniform,
                                      nir_metadata_control_flow, &uniform);
 }
+
+/* hk_shader.c hk_g17p_lower_storage_records (3696-3720), which hk runs on
+ * the M5 after lower_uniforms (5375-5379): a store's handle names its PBE by
+ * byte offset, the M5's imgwci by the index of a 32-byte PBE record
+ * (HK_G17P_PBE_RECORD_SIZE) in the heap its uniform points at -- here the
+ * argument table (agx3_pack_binary.c agx3_emit_storage_image_write). hk's
+ * folding of a shifted or constant offset (hk_g17p_pbe_record) is left to
+ * the optimizer. */
+static bool
+lower_pbe_record(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_bindless_image_store)
+      return false;
+
+   nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+   assert(handle && handle->intrinsic == nir_intrinsic_bindless_image_agx);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *record = nir_ushr_imm(b, handle->src[0].ssa, 5 /* log2(32) */);
+   nir_src_rewrite(&intr->src[0],
+                   nir_bindless_image_agx(b, record,
+                                          .desc_set = nir_intrinsic_desc_set(handle)));
+   return true;
+}
+
+bool
+agx_metal_lower_pbe_records(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, lower_pbe_record, nir_metadata_control_flow,
+                                     NULL);
+}

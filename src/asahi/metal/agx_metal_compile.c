@@ -184,6 +184,8 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
    }
    const unsigned table = agx_metal_table_uniform(stage, nr_vbos);
    NIR_PASS(_, nir, agx_metal_lower_table_uniform, table);
+   /* M5 image stores by PBE record index (hk_shader.c:5375-5379) */
+   NIR_PASS(_, nir, agx_metal_lower_pbe_records);
    out->table_uniform = table;
    out->nr_vbos = nr_vbos;
 

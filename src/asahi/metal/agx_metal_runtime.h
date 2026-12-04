@@ -118,6 +118,12 @@ unsigned agx_metal_table_max_buffers(void);
 unsigned agx_metal_table_buffer_offset(unsigned index);
 /* where the constant data's u64 address is */
 unsigned agx_metal_table_constant_data_offset(void);
+unsigned agx_metal_table_max_textures(void);
+unsigned agx_metal_table_max_samplers(void);
+/* where texture slot INDEX's 96-byte record and sampler slot INDEX's 40-byte
+ * record are (agx_metal_texture.h fills them) */
+unsigned agx_metal_table_texture_offset(unsigned index);
+unsigned agx_metal_table_sampler_offset(unsigned index);
 
 #ifdef __cplusplus
 }

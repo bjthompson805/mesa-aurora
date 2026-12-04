@@ -181,6 +181,12 @@ bool agx_metal_lower_bindings(struct nir_shader *nir, const char **error);
  */
 bool agx_metal_lower_table_uniform(struct nir_shader *nir, unsigned uniform);
 
+/* Then, on the M5: image stores name their PBE by its 32-byte record index
+ * in the table, not its byte offset, as Honeykrisp's
+ * hk_g17p_lower_storage_records. The table's PBE offsets (AGX_METAL_TEXTURE_PBE
+ * in each texture record) are multiples of 32. */
+bool agx_metal_lower_pbe_records(struct nir_shader *nir);
+
 /* Texture reads, samples and gathers into 16-bit vectors (Metal's half4
  * reads) become 32-bit ones converted after, the only results M5's indexed
  * texture reads take. Run after agx_preprocess_nir_m5, before

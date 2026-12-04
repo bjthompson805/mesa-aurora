@@ -295,3 +295,27 @@ agx_metal_table_constant_data_offset(void)
 {
    return AGX_METAL_CONSTANT_DATA_OFFSET;
 }
+
+unsigned
+agx_metal_table_max_textures(void)
+{
+   return AGX_METAL_MAX_TEXTURES;
+}
+
+unsigned
+agx_metal_table_max_samplers(void)
+{
+   return AGX_METAL_MAX_SAMPLERS;
+}
+
+unsigned
+agx_metal_table_texture_offset(unsigned index)
+{
+   return AGX_METAL_TEXTURES_OFFSET + index * AGX_METAL_TEXTURE_STRIDE;
+}
+
+unsigned
+agx_metal_table_sampler_offset(unsigned index)
+{
+   return AGX_METAL_SAMPLERS_OFFSET + index * AGX_METAL_SAMPLER_STRIDE;
+}

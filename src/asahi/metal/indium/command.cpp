@@ -5,7 +5,9 @@
  * indium-agx: command queues, command buffers and compute encoders.
  *
  * A compute encoder records its dispatches on the CPU, each with a snapshot
- * of the argument table's buffer slots. endEncoding lays them out in GPU
+ * of the argument table's buffer, texture and sampler slots (the textures'
+ * and samplers' records index the device's heaps, whose addresses every
+ * launch's uniforms carry). endEncoding lays them out in GPU
  * memory -- one argument table, uniform block and state-loader program per
  * dispatch, one CDM stream for the encoder (agx_metal_launch_append) -- and
  * hands the stream to its command buffer. commit submits the command
@@ -333,16 +335,22 @@ void CommandBuffer::runHandlers(std::vector<Handler> &handlers) {
 /* -- compute encoders ----------------------------------------------------- */
 
 static unsigned tablePrefix() {
-   /* the buffer slots and the constant-data address: what a dispatch
-    * snapshots (textures and samplers are not implemented) */
+   /* the buffer slots and the constant-data address: what every dispatch
+    * snapshots */
    return agx_metal_table_constant_data_offset() + 8;
+}
+
+static unsigned tableBindingsEnd() {
+   /* past the last sampler record: every slot an encoder binds */
+   return agx_metal_table_sampler_offset(agx_metal_table_max_samplers());
 }
 
 ComputeCommandEncoder::ComputeCommandEncoder(std::shared_ptr<Device> device, std::shared_ptr<CommandBuffer> commandBuffer,
                                              Indium::DispatchType dispatchType)
    : _device(std::move(device)), _commandBuffer(std::move(commandBuffer)), _dispatchType(dispatchType),
-     _table(tablePrefix(), 0), _buffers(agx_metal_table_max_buffers()),
-     _offsets(agx_metal_table_max_buffers(), 0) {}
+     _table(tableBindingsEnd(), 0), _tableUsed(tablePrefix()), _buffers(agx_metal_table_max_buffers()),
+     _offsets(agx_metal_table_max_buffers(), 0), _textures(agx_metal_table_max_textures()),
+     _samplers(agx_metal_table_max_samplers()) {}
 
 ComputeCommandEncoder::~ComputeCommandEncoder() {
    if (!_ended) {
@@ -427,28 +435,91 @@ void ComputeCommandEncoder::setBytes(const void *bytes, size_t length, size_t in
    bindAddress(index, va, length);
 }
 
-void ComputeCommandEncoder::setSamplerState(std::shared_ptr<Indium::SamplerState>, size_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::setSamplerState");
+void ComputeCommandEncoder::writeTable(unsigned offset, const void *data, size_t size) {
+   std::memcpy(_table.data() + offset, data, size);
+   _tableUsed = std::max(_tableUsed, size_t(offset) + size);
 }
 
-void ComputeCommandEncoder::setSamplerState(std::shared_ptr<Indium::SamplerState>, float, float, size_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::setSamplerState (LOD clamps)");
+/* A sampler at a Metal index: its 40-byte record (agx_metal_sampler_record)
+ * in the table; none, a zero record (heap index 0, the texel-fetch sampler,
+ * as an unwritten hk descriptor reads). */
+void ComputeCommandEncoder::setSamplerState(std::shared_ptr<Indium::SamplerState> state, size_t index) {
+   if (index >= _samplers.size()) {
+      log("setSamplerState: index %zu is past the %zu sampler slots", index, _samplers.size());
+      return;
+   }
+   auto ours = std::dynamic_pointer_cast<SamplerState>(state);
+   if (state && !ours) {
+      log("setSamplerState: not a sampler state of this device");
+      return;
+   }
+   _samplers[index] = ours;
+   static const uint8_t none[AGX_METAL_SAMPLER_RECORD_BYTES] = {};
+   writeTable(agx_metal_table_sampler_offset(unsigned(index)), ours ? ours->record() : none,
+              AGX_METAL_SAMPLER_RECORD_BYTES);
 }
 
-void ComputeCommandEncoder::setSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &, Indium::Range<size_t>) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::setSamplerStates");
+/* The LOD clamps are the sampler's own on the M5 (hk_native_sampler.c packs
+ * them into the word), so a sampler with other clamps is another sampler:
+ * one made like it, which the encoder keeps (my choice; the Vulkan indium
+ * clones the sampler likewise, sampler.cpp cloneWithClamps). */
+void ComputeCommandEncoder::setSamplerState(std::shared_ptr<Indium::SamplerState> state, float lodMinClamp, float lodMaxClamp, size_t index) {
+   auto ours = std::dynamic_pointer_cast<SamplerState>(state);
+   if (!ours) {
+      if (state)
+         log("setSamplerState: not a sampler state of this device");
+      else
+         setSamplerState(nullptr, index);
+      return;
+   }
+   Indium::SamplerDescriptor descriptor = ours->descriptor();
+   descriptor.lodMinClamp = lodMinClamp;
+   descriptor.lodMaxClamp = lodMaxClamp;
+   auto clamped = _device->newSamplerState(descriptor);
+   if (!clamped) {
+      log("setSamplerState: no sampler with LOD clamps %g..%g: the slot is left as it was",
+          lodMinClamp, lodMaxClamp);
+      return;
+   }
+   setSamplerState(clamped, index);
 }
 
-void ComputeCommandEncoder::setSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &, const std::vector<float> &, const std::vector<float> &, Indium::Range<size_t>) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::setSamplerStates (LOD clamps)");
+void ComputeCommandEncoder::setSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &states, Indium::Range<size_t> range) {
+   for (size_t i = 0; i < range.length; i++)
+      setSamplerState(i < states.size() ? states[i] : nullptr, range.start + i);
 }
 
-void ComputeCommandEncoder::setTexture(std::shared_ptr<Indium::Texture>, size_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::setTexture");
+void ComputeCommandEncoder::setSamplerStates(const std::vector<std::shared_ptr<Indium::SamplerState>> &states, const std::vector<float> &lodMinClamps, const std::vector<float> &lodMaxClamps, Indium::Range<size_t> range) {
+   for (size_t i = 0; i < range.length; i++) {
+      auto state = i < states.size() ? states[i] : nullptr;
+      if (i < lodMinClamps.size() && i < lodMaxClamps.size())
+         setSamplerState(state, lodMinClamps[i], lodMaxClamps[i], range.start + i);
+      else
+         setSamplerState(state, range.start + i);
+   }
 }
 
-void ComputeCommandEncoder::setTextures(const std::vector<std::shared_ptr<Indium::Texture>> &, Indium::Range<size_t>) {
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::setTextures");
+/* A texture at a Metal index: its 96-byte record (agx_metal_texture_record)
+ * in the table; none, a zero record (heap index 0, the null texture). */
+void ComputeCommandEncoder::setTexture(std::shared_ptr<Indium::Texture> texture, size_t index) {
+   if (index >= _textures.size()) {
+      log("setTexture: index %zu is past the %zu texture slots", index, _textures.size());
+      return;
+   }
+   auto ours = std::dynamic_pointer_cast<Texture>(texture);
+   if (texture && !ours) {
+      log("setTexture: not a texture of this device");
+      return;
+   }
+   _textures[index] = ours;
+   static const uint8_t none[AGX_METAL_TEXTURE_RECORD_BYTES] = {};
+   writeTable(agx_metal_table_texture_offset(unsigned(index)), ours ? ours->record() : none,
+              AGX_METAL_TEXTURE_RECORD_BYTES);
+}
+
+void ComputeCommandEncoder::setTextures(const std::vector<std::shared_ptr<Indium::Texture>> &textures, Indium::Range<size_t> range) {
+   for (size_t i = 0; i < range.length; i++)
+      setTexture(i < textures.size() ? textures[i] : nullptr, range.start + i);
 }
 
 void ComputeCommandEncoder::setThreadgroupMemoryLength(size_t, size_t) {
@@ -501,7 +572,7 @@ void ComputeCommandEncoder::record(Indium::Size grid, Indium::Size threads, bool
 
    Dispatch d;
    d.pipeline = _pipeline;
-   d.table = _table;
+   d.table.assign(_table.begin(), _table.begin() + _tableUsed);
    /* the pipeline's constant data (agx_metal_kernel_constant_data_va) */
    const uint64_t constants = agx_metal_kernel_constant_data_va(&_pipeline->kernel());
    std::memcpy(d.table.data() + agx_metal_table_constant_data_offset(), &constants, 8);
@@ -514,6 +585,15 @@ void ComputeCommandEncoder::record(Indium::Size grid, Indium::Size threads, bool
    for (const auto &buffer : _buffers) {
       if (buffer)
          _retained.push_back(buffer);
+   }
+   /* their memory and heap entries, until the command buffer completes */
+   for (const auto &texture : _textures) {
+      if (texture)
+         _retained.push_back(texture);
+   }
+   for (const auto &sampler : _samplers) {
+      if (sampler)
+         _retained.push_back(sampler);
    }
 }
 
@@ -627,6 +707,9 @@ void ComputeCommandEncoder::finish() {
       std::memcpy(table, d.table.data(), d.table.size());
       struct agx_metal_launch launch = {};
       launch.table_va = stream->tables->va() + i * block;
+      /* the device's heaps, which the records' indices select in */
+      launch.texture_heap_va = _device->textureHeapVa();
+      launch.sampler_heap_va = _device->samplerHeapVa();
       for (unsigned k = 0; k < 3; k++) {
          launch.grid[k] = d.grid[k];
          launch.threads_per_threadgroup[k] = d.threads[k];

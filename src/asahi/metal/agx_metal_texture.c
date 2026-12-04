@@ -1,0 +1,505 @@
+/*
+ * Copyright 2026 the m5-metal authors
+ * SPDX-License-Identifier: MIT
+ *
+ * agx_metal_texture.h: Metal textures and samplers on the M5 (G17G) the way
+ * Honeykrisp makes Vulkan images, image views and samplers there. The file
+ * and line of every Honeykrisp step taken is cited; what is this project's
+ * own is marked "my choice".
+ */
+
+#include "agx_metal_texture.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "agx_metal.h"
+#include "asahi/compiler/agx_nir.h"
+#include "asahi/layout/layout.h"
+#include "asahi/lib/agx_helpers.h"
+#include "asahi/vulkan/hk_native_descriptor_pack.h"
+#include "asahi/vulkan/hk_native_sampler.h"
+#include "util/format/u_format.h"
+#include "util/u_math.h"
+
+#define CHIP AGX_CHIP_G17G /* the M5's GPU */
+
+static_assert(AGX_METAL_TEXTURE_DESCRIPTOR_BYTES == HK_TEXTURE_DESCRIPTOR_AGX3_SIZE,
+              "texture heap entries are native texture descriptors");
+static_assert(AGX_METAL_PBE_DESCRIPTOR_BYTES == HK_PBE_DESCRIPTOR_AGX3_SIZE,
+              "native PBE descriptors");
+static_assert(AGX_METAL_TEXTURE_RECORD_BYTES == AGX_METAL_TEXTURE_STRIDE &&
+                 AGX_METAL_TEXTURE_RECORD_BYTES == AGX_G17P_EMRT_DESCRIPTOR_SIZE,
+              "the table's texture record is Honeykrisp's 96-byte storage record");
+static_assert(AGX_METAL_SAMPLER_RECORD_BYTES == AGX_METAL_SAMPLER_STRIDE &&
+                 AGX_METAL_SAMPLER_RECORD_BYTES == HK_SAMPLED_IMAGE_SW_SIZE,
+              "the table's sampler record is Honeykrisp's sampler block");
+static_assert(AGX_METAL_SAMPLER_MAX_BYTES == HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE,
+              "sampler heap elements");
+
+struct agx_metal_image {
+   enum agx_metal_image_type type;
+   enum pipe_format format;
+   uint8_t swizzle[4]; /* pipe_swizzle */
+   struct ail_layout layout;
+};
+
+/* -- images --------------------------------------------------------------- */
+
+/* MTLPixelFormat -> the pipe format Honeykrisp lays out and samples for the
+ * Vulkan format of the same memory layout (vk_format_to_pipe_format). The
+ * formats this handles so far; the others are refused (my choice of list). */
+static enum pipe_format
+pipe_format_of(unsigned mtl)
+{
+   switch (mtl) {
+   case 10:  return PIPE_FORMAT_R8_UNORM;           /* R8Unorm */
+   case 30:  return PIPE_FORMAT_R8G8_UNORM;         /* RG8Unorm */
+   case 70:  return PIPE_FORMAT_R8G8B8A8_UNORM;     /* RGBA8Unorm */
+   case 71:  return PIPE_FORMAT_R8G8B8A8_SRGB;      /* RGBA8Unorm_sRGB */
+   case 80:  return PIPE_FORMAT_B8G8R8A8_UNORM;     /* BGRA8Unorm */
+   case 81:  return PIPE_FORMAT_B8G8R8A8_SRGB;      /* BGRA8Unorm_sRGB */
+   case 25:  return PIPE_FORMAT_R16_FLOAT;          /* R16Float */
+   case 65:  return PIPE_FORMAT_R16G16_FLOAT;       /* RG16Float */
+   case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT; /* RGBA16Float */
+   case 55:  return PIPE_FORMAT_R32_FLOAT;          /* R32Float */
+   case 105: return PIPE_FORMAT_R32G32_FLOAT;       /* RG32Float */
+   case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT; /* RGBA32Float */
+   case 53:  return PIPE_FORMAT_R32_UINT;           /* R32Uint */
+   case 54:  return PIPE_FORMAT_R32_SINT;           /* R32Sint */
+   case 123: return PIPE_FORMAT_R32G32B32A32_UINT;  /* RGBA32Uint */
+   default:  return PIPE_FORMAT_NONE;
+   }
+}
+
+/* MTLTextureSwizzle -> pipe_swizzle, as hk_image_view.c vk_swizzle_to_pipe
+ * (103-122) maps Vulkan's */
+static bool
+pipe_swizzle_of(uint8_t mtl, uint8_t *out)
+{
+   static const uint8_t map[] = {
+      PIPE_SWIZZLE_0, PIPE_SWIZZLE_1, PIPE_SWIZZLE_X,
+      PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W,
+   };
+   if (mtl >= ARRAY_SIZE(map))
+      return false;
+   *out = map[mtl];
+   return true;
+}
+
+bool
+agx_metal_pixel_format_handled(unsigned pixel_format)
+{
+   const enum pipe_format format = pipe_format_of(pixel_format);
+   return format != PIPE_FORMAT_NONE && ail_is_valid_pixel_format(format);
+}
+
+struct agx_metal_image *
+agx_metal_image_create(const struct agx_metal_image_info *info, const char **why)
+{
+   const enum pipe_format format = pipe_format_of(info->pixel_format);
+   if (format == PIPE_FORMAT_NONE || !ail_is_valid_pixel_format(format)) {
+      *why = "pixel format not handled";
+      return NULL;
+   }
+   if (info->type != AGX_METAL_IMAGE_2D && info->type != AGX_METAL_IMAGE_2D_ARRAY) {
+      *why = "texture type not handled";
+      return NULL;
+   }
+   /* hk's limits (hk_physical_device.c:1188 maxImageDimension2D, 1196
+    * maxImageArrayLayers); levels up to the full chain and AIL_MAX_MIP_LEVELS */
+   const uint32_t max_levels = util_logbase2(MAX2(info->width, info->height)) + 1;
+   if (!info->width || !info->height || info->width > 16384 || info->height > 16384 ||
+       !info->layers || info->layers > 2048 ||
+       (info->type == AGX_METAL_IMAGE_2D && info->layers != 1) || !info->levels ||
+       info->levels > max_levels || info->levels > AIL_MAX_MIP_LEVELS) {
+      *why = "size, array length or mipmap level count out of range";
+      return NULL;
+   }
+
+   struct agx_metal_image *image = calloc(1, sizeof(*image));
+   if (!image) {
+      *why = "out of memory";
+      return NULL;
+   }
+   image->type = info->type;
+   image->format = format;
+   for (unsigned i = 0; i < 4; i++) {
+      if (!pipe_swizzle_of(info->swizzle[i], &image->swizzle[i])) {
+         free(image);
+         *why = "texture swizzle out of range";
+         return NULL;
+      }
+   }
+
+   /* hk_image.c:1623-1645 for VK_IMAGE_TILING_OPTIMAL on M5: the M5 layout
+    * policy, GPU tiling (hk_map_tiling, 1373-1374), the padded format (the
+    * same as the format for every format above, hk_image.h:221-240), array
+    * layers in depth_px, writeable and renderable. Uncompressed: hk
+    * compresses some M5 images (hk_can_compress_create_info, hk_image.c:
+    * 1331-1363); not doing so is my choice, so the texture unit, the PBE and
+    * ail_tile/ail_detile all see plain tiles. */
+   image->layout = (struct ail_layout){
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(CHIP)),
+      .tiling = AIL_TILING_GPU,
+      .compressed = false,
+      .mipmapped_z = false,
+      .format = format,
+      .width_px = info->width,
+      .height_px = info->height,
+      .depth_px = info->layers,
+      .levels = info->levels,
+      .sample_count_sa = 1,
+      .writeable_image = true,
+      .renderable = true,
+   };
+   ail_make_miptree(&image->layout);
+   return image;
+}
+
+void
+agx_metal_image_free(struct agx_metal_image *image)
+{
+   free(image);
+}
+
+uint64_t
+agx_metal_image_size(const struct agx_metal_image *image)
+{
+   return image->layout.size_B;
+}
+
+unsigned
+agx_metal_image_alignment(void)
+{
+   /* HK_IMAGE_PLANE_ALIGN_B (hk_image_layout_core.h:12), the alignment
+    * hk_image_plane_add_req (hk_image.c:1939) asks of image memory */
+   return 128;
+}
+
+unsigned
+agx_metal_image_texel_size(const struct agx_metal_image *image)
+{
+   return util_format_get_blocksize(image->format);
+}
+
+/* hk_image_view.c pack_texture (220-445) for a view of the whole image:
+ * HK_DESC_USAGE_SAMPLED, every level and layer. For the types and formats
+ * here the HK_DESC_USAGE_STORAGE pack, which hk puts in the storage heap
+ * entry, is the same bytes: they differ only for cube views (cubes_to_2d,
+ * 233, 310-315) and padded RGB formats (283-284). */
+bool
+agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, void *out)
+{
+   const struct ail_layout *layout = &image->layout;
+   const enum pipe_format p_format = image->format;
+   const struct util_format_description *desc = util_format_description(p_format);
+   const unsigned layers = image->type == AGX_METAL_IMAGE_2D_ARRAY ? layout->depth_px : 1;
+
+   /* the format's swizzle composed with the texture's (269-274, 317) */
+   const uint8_t format_swizzle[4] = {
+      desc->swizzle[0], desc->swizzle[1], desc->swizzle[2], desc->swizzle[3],
+   };
+   uint8_t out_swizzle[4];
+   util_format_compose_swizzles(format_swizzle, image->swizzle, out_swizzle);
+
+   struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+   /* translate_image_view_type (57-101): 2D or 2D array, one sample */
+   cfg.dimension = image->type == AGX_METAL_IMAGE_2D_ARRAY ? AGX_TEXTURE_DIMENSION_2D_ARRAY
+                                                           : AGX_TEXTURE_DIMENSION_2D;
+   cfg.layout = agx_translate_layout(layout->tiling);           /* 324 */
+   cfg.channels = ail_pixel_format[p_format].channels;          /* 325 */
+   cfg.type = ail_pixel_format[p_format].type;                  /* 326 */
+   cfg.swizzle_r = agx_channel_from_pipe(out_swizzle[0]);       /* 329-332 */
+   cfg.swizzle_g = agx_channel_from_pipe(out_swizzle[1]);
+   cfg.swizzle_b = agx_channel_from_pipe(out_swizzle[2]);
+   cfg.swizzle_a = agx_channel_from_pipe(out_swizzle[3]);
+   /* an unblocked format: the whole chain from the image's start (355-359) */
+   cfg.address = va + ail_get_layer_offset_B(layout, 0);
+   cfg.width = layout->width_px;
+   cfg.height = layout->height_px;
+   cfg.first_level = 0;
+   cfg.last_level = layout->levels - 1;
+   cfg.srgb = desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB; /* 401 */
+   cfg.unk_mipmapped = layout->levels > 1;                      /* 402 */
+   cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3; /* 403 */
+   cfg.depth = layers;                                          /* 423 */
+   cfg.page_aligned_layers = layout->page_aligned_layers;       /* 438 */
+   return hk_pack_native_texture(agx_chip_descriptor_generation(CHIP),
+                                 (struct hk_native_texture_descriptor *)out, &cfg);
+}
+
+/* hk_image_view.c pack_pbe (447-755) for HK_DESC_USAGE_STORAGE on a view of
+ * the whole image: one sample, uncompressed, GPU tiled, level 0. A layered
+ * store is described as 3D on the M5 (514-524), which the caller does not
+ * ask for yet (indium refuses writable arrays). */
+bool
+agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
+                    uint64_t *atomic_sw)
+{
+   const unsigned generation = agx_chip_descriptor_generation(CHIP);
+   const struct ail_layout *layout = &image->layout;
+   *atomic_sw = 0;
+   if (!hk_native_pbe_hardware_supported(generation) ||  /* 457-460 */
+       image->type != AGX_METAL_IMAGE_2D)
+      return false;
+
+   /* hk_padded_image_format and hk_scaled_texture_format leave these
+    * formats as they are (471-476) */
+   const enum pipe_format p_format = image->format;
+   const struct util_format_description *desc = util_format_description(p_format);
+
+   struct AGX_PBE cfg = {AGX_PBE_header};
+   cfg.dimension = AGX_TEXTURE_DIMENSION_2D;                 /* 510-512 */
+   cfg.layout = agx_translate_layout(layout->tiling);        /* 570 */
+   cfg.channels = ail_pixel_format[p_format].channels;       /* 571 */
+   cfg.type = ail_pixel_format[p_format].type;               /* 572 */
+   cfg.srgb = util_format_is_srgb(p_format);                 /* 573 */
+   for (unsigned i = 0; i < desc->nr_channels; ++i) {         /* 577-586 */
+      if (desc->swizzle[i] == 0)
+         cfg.swizzle_r = i;
+      else if (desc->swizzle[i] == 1)
+         cfg.swizzle_g = i;
+      else if (desc->swizzle[i] == 2)
+         cfg.swizzle_b = i;
+      else if (desc->swizzle[i] == 3)
+         cfg.swizzle_a = i;
+   }
+   cfg.buffer = va + ail_get_layer_offset_B(layout, 0);      /* 588, 639 */
+   cfg.unk_mipmapped = layout->levels > 1;                   /* 589 */
+   cfg.width = layout->width_px;                             /* 640-642 */
+   cfg.height = layout->height_px;
+   cfg.level = 0;
+   cfg.layers = 1;                                           /* 656 */
+   cfg.levels = layout->levels;                              /* 665 */
+   cfg.page_aligned_layers = layout->page_aligned_layers;    /* 678 */
+
+   /* the image-atomic word of the storage record (727-743) */
+   if (!hk_pack_g17p_image_atomic_sw(ail_get_level_offset_B(layout, cfg.level),
+                                     layout->tilesize_el[0].width_el,
+                                     layout->tilesize_el[0].height_el,
+                                     layout->layer_stride_B, 1, atomic_sw))
+      return false;
+
+   return hk_pack_native_pbe(generation, (struct hk_native_pbe_descriptor *)out, &cfg);
+}
+
+bool
+agx_metal_null_texture(void *out)
+{
+   /* texture heap entry 0 (hk_device.c:1227-1235) */
+   return hk_set_null_native_texture(agx_chip_descriptor_generation(CHIP),
+                                     (struct hk_native_texture_descriptor *)out);
+}
+
+bool
+agx_metal_null_pbe(void *out)
+{
+   /* a storage record without a writable image (hk_descriptor_set.c:506-507) */
+   return hk_set_null_native_pbe(agx_chip_descriptor_generation(CHIP),
+                                 (struct hk_native_pbe_descriptor *)out);
+}
+
+/* hk_image.c hk_copy_memory_to_image (2341-2400) for one layer of one level,
+ * a region of whole texels */
+void
+agx_metal_image_upload(const struct agx_metal_image *image, void *map, unsigned level,
+                       unsigned layer, unsigned x, unsigned y, unsigned w, unsigned h,
+                       const void *src, size_t pitch)
+{
+   const struct ail_layout *layout = &image->layout;
+   const unsigned blocksize_B = util_format_get_blocksize(layout->format);
+   char *dst = (char *)map + ail_get_layer_level_B(layout, layer, level);
+   if (!ail_is_level_twiddled_uncompressed(layout, level)) {
+      const uint32_t dst_pitch = ail_get_linear_stride_B(layout, level);
+      for (unsigned row = 0; row < h; row++) {
+         memcpy(dst + dst_pitch * (row + y) + x * blocksize_B,
+                (const char *)src + pitch * row, w * blocksize_B);
+      }
+   } else {
+      ail_tile(dst, (void *)src, layout, level, pitch, x, y, w, h);
+   }
+}
+
+/* hk_image.c hk_copy_image_to_memory (2415-2480), likewise */
+void
+agx_metal_image_download(const struct agx_metal_image *image, const void *map,
+                         unsigned level, unsigned layer, unsigned x, unsigned y,
+                         unsigned w, unsigned h, void *dst, size_t pitch)
+{
+   const struct ail_layout *layout = &image->layout;
+   const unsigned blocksize_B = util_format_get_blocksize(layout->format);
+   const char *src = (const char *)map + ail_get_layer_level_B(layout, layer, level);
+   if (!ail_is_level_twiddled_uncompressed(layout, level)) {
+      const uint32_t src_pitch = ail_get_linear_stride_B(layout, level);
+      for (unsigned row = 0; row < h; row++) {
+         memcpy((char *)dst + pitch * row,
+                src + src_pitch * (row + y) + x * blocksize_B, w * blocksize_B);
+      }
+   } else {
+      ail_detile((void *)src, dst, layout, level, pitch, x, y, w, h);
+   }
+}
+
+/* hk_descriptor_set.c write_storage_image_view_desc (448-525): the texture
+ * at 0, the PBE after it, the texture heap index at
+ * AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, the atomic word at
+ * AGX_G17P_IMAGE_ATOMIC_SW_OFFSET, a zero store window (the native store).
+ * The sampled heap index of a sampled record (hk_descriptor_set.h:61-64)
+ * sits at AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, inside the same 96 bytes: the
+ * table's record serves both (agx_metal.h), and both indices are the
+ * texture's one heap entry (see agx_metal_image_texture). */
+void
+agx_metal_texture_record(void *record, const void *texture, const void *pbe,
+                         uint32_t heap_index, uint64_t atomic_sw)
+{
+   uint8_t *r = record;
+   memset(r, 0, AGX_METAL_TEXTURE_RECORD_BYTES);
+   memcpy(r + AGX_METAL_TEXTURE_DESCRIPTOR, texture, HK_TEXTURE_DESCRIPTOR_AGX3_SIZE);
+   memcpy(r + AGX_METAL_TEXTURE_PBE, pbe, HK_PBE_DESCRIPTOR_AGX3_SIZE);
+   memcpy(r + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, &heap_index, 4);
+   memcpy(r + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, &heap_index, 4);
+   memcpy(r + AGX_G17P_IMAGE_ATOMIC_SW_OFFSET, &atomic_sw, 8);
+}
+
+/* -- samplers ------------------------------------------------------------- */
+
+unsigned
+agx_metal_sampler_size(void)
+{
+   return agx_chip_sampler_heap_element_size(CHIP);
+}
+
+/* MTLSamplerAddressMode -> agx_wrap, as hk_sampler.c translate_address_mode
+ * (24-38) maps Vulkan's. ClampToZero is clamp-to-border with a transparent
+ * black border (my choice: the nearest hardware mode; a format without
+ * alpha then reads alpha from the border, not the opaque one Metal gives). */
+static bool
+wrap_of(unsigned mtl, enum agx_wrap *wrap, bool *zero_border, bool *colour_border)
+{
+   switch (mtl) {
+   case 0: *wrap = AGX_WRAP_CLAMP_TO_EDGE; return true;            /* ClampToEdge */
+   case 1: *wrap = AGX_WRAP_MIRRORED_CLAMP_TO_EDGE; return true;   /* MirrorClampToEdge */
+   case 2: *wrap = AGX_WRAP_REPEAT; return true;                   /* Repeat */
+   case 3: *wrap = AGX_WRAP_MIRRORED_REPEAT; return true;          /* MirrorRepeat */
+   case 4: *wrap = AGX_WRAP_CLAMP_TO_BORDER; *zero_border = true; return true;
+   case 5: *wrap = AGX_WRAP_CLAMP_TO_BORDER; *colour_border = true; return true;
+   default: return false;
+   }
+}
+
+bool
+agx_metal_sampler(const struct agx_metal_sampler_info *info, void *out, const char **why)
+{
+   struct hk_native_sampler_state state = {0};
+
+   /* hk_sampler.c translate_filter (58-66): Nearest 0, Linear 1 as Vulkan's */
+   if (info->min_filter > 1 || info->mag_filter > 1) {
+      *why = "min/mag filter out of range";
+      return false;
+   }
+   state.minify = info->min_filter ? AGX_FILTER_LINEAR : AGX_FILTER_NEAREST;
+   state.magnify = info->mag_filter ? AGX_FILTER_LINEAR : AGX_FILTER_NEAREST;
+
+   /* hk_sampler.c translate_mipfilter (68-81); NotMipmapped samples level 0,
+    * the Gallium driver's PIPE_TEX_MIPFILTER_NONE (agx_state.c:584) */
+   switch (info->mip_filter) {
+   case 0: state.mip_filter = AGX_MIP_FILTER_NONE; break;
+   case 1: state.mip_filter = AGX_MIP_FILTER_NEAREST; break;
+   case 2: state.mip_filter = AGX_MIP_FILTER_LINEAR; break;
+   default:
+      *why = "mip filter out of range";
+      return false;
+   }
+
+   bool zero_border = false, colour_border = false;
+   if (!wrap_of(info->address[0], &state.wrap_s, &zero_border, &colour_border) ||
+       !wrap_of(info->address[1], &state.wrap_t, &zero_border, &colour_border) ||
+       !wrap_of(info->address[2], &state.wrap_r, &zero_border, &colour_border)) {
+      *why = "address mode out of range";
+      return false;
+   }
+
+   /* hk_sampler.c translate_border_color (126-150) for the three fixed
+    * colours, none of them custom on the M5 for these formats (the RGBA4
+    * workaround of is_border_color_custom, 97-103, concerns a format not
+    * handled here) */
+   enum agx_border_colour border;
+   switch (info->border_color) {
+   case 0: border = AGX_BORDER_COLOUR_TRANSPARENT_BLACK; break;
+   case 1: border = AGX_BORDER_COLOUR_OPAQUE_BLACK; break;
+   case 2: border = AGX_BORDER_COLOUR_OPAQUE_WHITE; break;
+   default:
+      *why = "border colour out of range";
+      return false;
+   }
+   if (zero_border && colour_border && border != AGX_BORDER_COLOUR_TRANSPARENT_BLACK) {
+      /* one border per sampler: ClampToZero on one axis and another border
+       * colour on another cannot both hold (my choice to refuse) */
+      *why = "ClampToZero with a border colour other than transparent black";
+      return false;
+   }
+   state.border_colour = colour_border ? border : AGX_BORDER_COLOUR_TRANSPARENT_BLACK; /* 190-194 */
+
+   /* hk_sampler.c translate_texsamp_compare_op (40-56): MTLCompareFunction
+    * has Vulkan's order. Metal applies it only to comparison sampling; the
+    * Gen5 packer writes it whatever compare_enable says
+    * (hk_native_sampler.c:122-127), and the M5 compares only in comparison
+    * instructions, so it is packed as given (my choice; hk packs LEQUAL for a
+    * sampler without compareEnable, hk_sampler.c:187-189). */
+   static const enum agx_compare_func compare[] = {
+      AGX_COMPARE_FUNC_NEVER,   AGX_COMPARE_FUNC_LESS,      AGX_COMPARE_FUNC_EQUAL,
+      AGX_COMPARE_FUNC_LEQUAL,  AGX_COMPARE_FUNC_GREATER,   AGX_COMPARE_FUNC_NOT_EQUAL,
+      AGX_COMPARE_FUNC_GEQUAL,  AGX_COMPARE_FUNC_ALWAYS,
+   };
+   if (info->compare_function >= ARRAY_SIZE(compare)) {
+      *why = "compare function out of range";
+      return false;
+   }
+   state.compare_func = compare[info->compare_function];
+   state.compare_enable = false;
+
+   /* hk_sampler.c:177-180: a power of two, 1 without anisotropy; Metal's
+    * 1..16 rounded up as hk rounds Vulkan's, past 16 clamped to the device's
+    * maxSamplerAnisotropy (hk_physical_device.c:1373), as Metal clamps it
+    * (my choice of where to clamp) */
+   state.maximum_anisotropy = util_next_power_of_two(CLAMP(info->max_anisotropy, 1, 16));
+
+   state.minimum_lod = info->lod_min_clamp;            /* hk_sampler.c:174 */
+   state.maximum_lod = info->lod_max_clamp;            /* 175 */
+   state.lod_bias = 0.0f;                              /* Metal has none */
+   state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
+   state.pixel_coordinates = !info->normalized_coordinates; /* 196 */
+
+   if (!hk_pack_native_sampler(CHIP, (struct hk_native_sampler_descriptor *)out, &state)) {
+      *why = "the M5 sampler packer refused the state";
+      return false;
+   }
+   return true;
+}
+
+bool
+agx_metal_txf_sampler(void *out)
+{
+   /* sampler heap entry 0 (hk_device.c:290-310) */
+   return hk_pack_native_txf_sampler(CHIP, (struct hk_native_sampler_descriptor *)out);
+}
+
+/* hk_descriptor_set.c write_sampled_image_view_desc (373-380) for an M5
+ * sampler: the packed sampler word, the native heap index (the M5's raw
+ * index, as metal_run binds it), no clamp-to-0 sampler (-1), no software LOD
+ * bias (hk_sampler.c:365-369: zero but on Gen4), at the offsets of
+ * hk_sampled_image_descriptor_layout (hk_native_descriptor.h:233-242) less
+ * the texture's 32 bytes. */
+void
+agx_metal_sampler_record(void *record, const void *sampler, uint16_t heap_index)
+{
+   uint8_t *r = record;
+   const int16_t no_clamp_0 = -1;
+   memset(r, 0, AGX_METAL_SAMPLER_RECORD_BYTES);
+   memcpy(r, sampler, 8);
+   memcpy(r + AGX_METAL_SAMPLER_HEAP_INDEX, &heap_index, 2);
+   memcpy(r + 10, &no_clamp_0, 2);
+}

@@ -1,0 +1,415 @@
+/*
+ * Copyright 2026 the m5-metal authors
+ * SPDX-License-Identifier: MIT
+ *
+ * indium-agx: textures and sampler states, and the device-wide heaps their
+ * descriptors live in.
+ *
+ * A texture is one BO laid out as Honeykrisp lays out an optimally tiled
+ * image on the M5 (agx_metal_texture.c), one entry in the texture heap (its
+ * native texture descriptor: sampled, read and queried through it) and the
+ * argument table's 96-byte record the encoders copy into a dispatch's table
+ * (agx_metal.h). A texture made with ShaderWrite also has a PBE descriptor
+ * in its record, which shader writes store through. replaceRegion and
+ * getBytes are CPU copies into and out of the tiled memory (ail_tile and
+ * ail_detile), as Honeykrisp's host image copies: the memory of every
+ * storage mode is mapped and coherent (agx_metal_runtime.h), and Metal's
+ * replaceRegion is done when it returns.
+ *
+ * A sampler state is one entry in the sampler heap (shared by equal states,
+ * as Honeykrisp shares them) and the table's 40-byte sampler record.
+ */
+
+#include "indium_agx.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+
+using namespace IndiumAgx;
+
+/* -- the heaps ------------------------------------------------------------ */
+
+bool DescriptorHeap::init(struct agx_device *dev, unsigned elementSize, uint32_t capacity,
+                          const char *label) {
+   /* zeroed, as hk's ZERO_ON_REUSE table (hk_descriptor_table.c
+    * hk_descriptor_table_alloc_single): a never-written entry reads as zero;
+    * write-combined like hk's (agx_bo_create without WRITEBACK) */
+   if (!agx_metal_bo_alloc(dev, size_t(elementSize) * capacity, 64, 0, label, &_bo)) {
+      _bo = {};
+      return false;
+   }
+   _elementSize = elementSize;
+   _capacity = capacity;
+   return true;
+}
+
+void DescriptorHeap::finish(struct agx_device *dev) {
+   if (_bo.bo)
+      agx_metal_bo_free(dev, &_bo);
+   _bo = {};
+   _free.clear();
+   _next = 0;
+}
+
+/* hk_descriptor_table_alloc_locked / add_locked: a freed index first, then
+ * the next one never used */
+bool DescriptorHeap::add(const void *data, uint32_t *index) {
+   std::lock_guard<std::mutex> lock(_mutex);
+   if (!_bo.bo)
+      return false;
+   uint32_t i;
+   if (!_free.empty()) {
+      i = _free.back();
+      _free.pop_back();
+   } else if (_next < _capacity) {
+      i = _next++;
+   } else {
+      return false;
+   }
+   std::memcpy(static_cast<uint8_t *>(_bo.map) + size_t(i) * _elementSize, data, _elementSize);
+   *index = i;
+   return true;
+}
+
+/* hk_descriptor_table_remove: zeroed, then free */
+void DescriptorHeap::remove(uint32_t index) {
+   std::lock_guard<std::mutex> lock(_mutex);
+   if (!_bo.bo || index >= _next)
+      return;
+   std::memset(static_cast<uint8_t *>(_bo.map) + size_t(index) * _elementSize, 0, _elementSize);
+   _free.push_back(index);
+}
+
+bool Device::addTexture(const void *descriptor, uint32_t *index) {
+   return _textureHeap.add(descriptor, index);
+}
+
+void Device::removeTexture(uint32_t index) {
+   _textureHeap.remove(index);
+}
+
+/* hk_sampler_heap_add_locked (hk_device.c:325-378): an equal sampler's
+ * entry, keyed by the packed word (the rest of the element is zero), or a
+ * new one */
+bool Device::acquireSampler(const void *descriptor, uint32_t *index) {
+   const auto *bytes = static_cast<const uint8_t *>(descriptor);
+   for (unsigned i = 8; i < agx_metal_sampler_size(); i++) {
+      if (bytes[i]) {
+         log("a sampler descriptor's byte %u is not zero: its packed word is no key", i);
+         return false;
+      }
+   }
+   uint64_t key;
+   std::memcpy(&key, descriptor, 8);
+   std::lock_guard<std::mutex> lock(_samplersMutex);
+   auto found = _samplers.find(key);
+   if (found != _samplers.end()) {
+      found->second.users++;
+      *index = found->second.index;
+      return true;
+   }
+   if (!_samplerHeap.add(descriptor, index))
+      return false;
+   _samplers.emplace(key, SharedSampler { *index, 1 });
+   return true;
+}
+
+/* hk_sampler_heap_remove_locked (hk_device.c:461-478) */
+void Device::releaseSampler(uint32_t index) {
+   std::lock_guard<std::mutex> lock(_samplersMutex);
+   for (auto it = _samplers.begin(); it != _samplers.end(); ++it) {
+      if (it->second.index != index)
+         continue;
+      if (--it->second.users == 0) {
+         _samplerHeap.remove(index);
+         _samplers.erase(it);
+      }
+      return;
+   }
+}
+
+/* -- textures ------------------------------------------------------------- */
+
+namespace {
+   bool isSrgb(Indium::PixelFormat format) {
+      return format == Indium::PixelFormat::RGBA8Unorm_sRGB ||
+             format == Indium::PixelFormat::BGRA8Unorm_sRGB;
+   }
+
+   /* "not handled" once per pixel format */
+   void refuseFormat(Indium::PixelFormat format, const char *why) {
+      static std::mutex mutex;
+      static std::set<size_t> said;
+      std::lock_guard<std::mutex> lock(mutex);
+      if (said.insert(static_cast<size_t>(format)).second)
+         log("newTexture: pixel format %zu: %s", static_cast<size_t>(format), why);
+   }
+}
+
+std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescriptor &descriptor) {
+   if (!_textureHeap.valid() || !_samplerHeap.valid()) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture without the texture heap");
+      return nullptr;
+   }
+   enum agx_metal_image_type type;
+   switch (descriptor.textureType) {
+   case Indium::TextureType::e2D: type = AGX_METAL_IMAGE_2D; break;
+   case Indium::TextureType::e2DArray: type = AGX_METAL_IMAGE_2D_ARRAY; break;
+   default:
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture of a type other than 2D and 2D array");
+      return nullptr;
+   }
+   if (descriptor.sampleCount != 1) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (multisampled)");
+      return nullptr;
+   }
+   const auto storage = storageModeOf(descriptor.resourceOptions);
+   if (storage == Indium::StorageMode::Memoryless) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (memoryless)");
+      return nullptr;
+   }
+   const bool writable = (static_cast<size_t>(descriptor.usage) &
+                          static_cast<size_t>(Indium::TextureUsage::ShaderWrite)) != 0;
+   if (writable && type == AGX_METAL_IMAGE_2D_ARRAY) {
+      /* the M5 stores to a layered image as 3D (hk_image_view.c:514-524),
+       * not exercised here yet: refused until it is (my choice) */
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (2D array with ShaderWrite)");
+      return nullptr;
+   }
+   if (writable && isSrgb(descriptor.pixelFormat)) {
+      /* no sRGB storage image in hk either (Vulkan has none) */
+      refuseFormat(descriptor.pixelFormat, "ShaderWrite of an sRGB format not handled");
+      return nullptr;
+   }
+   if (descriptor.depth != 1 ||
+       (type == AGX_METAL_IMAGE_2D && descriptor.arrayLength != 1) ||
+       descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX ||
+       descriptor.arrayLength > UINT32_MAX || descriptor.mipmapLevelCount > UINT32_MAX) {
+      log("newTexture: %zux%zux%zu, %zu layers, %zu levels: not a 2D texture's size",
+          descriptor.width, descriptor.height, descriptor.depth, descriptor.arrayLength,
+          descriptor.mipmapLevelCount);
+      return nullptr;
+   }
+
+   struct agx_metal_image_info info = {};
+   info.pixel_format = unsigned(descriptor.pixelFormat);
+   info.type = type;
+   info.width = uint32_t(descriptor.width);
+   info.height = uint32_t(descriptor.height);
+   info.layers = uint32_t(descriptor.arrayLength);
+   info.levels = uint32_t(descriptor.mipmapLevelCount);
+   info.swizzle[0] = uint8_t(descriptor.swizzle.red);
+   info.swizzle[1] = uint8_t(descriptor.swizzle.green);
+   info.swizzle[2] = uint8_t(descriptor.swizzle.blue);
+   info.swizzle[3] = uint8_t(descriptor.swizzle.alpha);
+   const char *why = nullptr;
+   struct agx_metal_image *image = agx_metal_image_create(&info, &why);
+   if (!image) {
+      if (agx_metal_pixel_format_handled(unsigned(descriptor.pixelFormat)))
+         log("newTexture: %zux%zu, %zu layers, %zu levels: %s", descriptor.width,
+             descriptor.height, descriptor.arrayLength, descriptor.mipmapLevelCount, why);
+      else
+         refuseFormat(descriptor.pixelFormat, why);
+      return nullptr;
+   }
+
+   /* the memory as a buffer's (newBuffer): write-back unless write-combining
+    * is asked for, mapped whatever the storage mode */
+   const bool writeCombined =
+      (static_cast<size_t>(descriptor.resourceOptions) &
+       static_cast<size_t>(Indium::ResourceOptions::CPUCacheModeWriteCombined)) != 0;
+   const uint64_t size = agx_metal_image_size(image);
+   auto memory = std::make_unique<GpuMemory>(shared_from_this(), size_t(size),
+                                             agx_metal_image_alignment(),
+                                             writeCombined ? 0 : AGX_METAL_BO_CACHED, "Metal texture");
+   if (!memory->valid()) {
+      log("newTexture: allocating %llu bytes failed", static_cast<unsigned long long>(size));
+      agx_metal_image_free(image);
+      return nullptr;
+   }
+   auto texture = std::make_shared<Texture>(shared_from_this(), descriptor, image, std::move(memory));
+   if (!texture->init())
+      return nullptr;
+   return texture;
+}
+
+Texture::Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor &descriptor,
+                 struct agx_metal_image *image, std::unique_ptr<GpuMemory> memory)
+   : _device(std::move(device)), _descriptor(descriptor), _image(image), _memory(std::move(memory)),
+     _storageMode(storageModeOf(descriptor.resourceOptions)),
+     _hazardTrackingMode(hazardTrackingModeOf(descriptor.resourceOptions)) {
+   _device->allocated(_memory->size());
+}
+
+Texture::~Texture() {
+   if (_hasHeapIndex)
+      _device->removeTexture(_heapIndex);
+   agx_metal_image_free(_image);
+   _device->released(_memory->size());
+}
+
+bool Texture::init() {
+   uint8_t texture[AGX_METAL_TEXTURE_DESCRIPTOR_BYTES];
+   uint8_t pbe[AGX_METAL_PBE_DESCRIPTOR_BYTES];
+   uint64_t atomic = 0;
+   if (!agx_metal_image_texture(_image, _memory->va(), texture)) {
+      log("newTexture: the texture descriptor did not pack");
+      return false;
+   }
+   const bool writable = (static_cast<size_t>(_descriptor.usage) &
+                          static_cast<size_t>(Indium::TextureUsage::ShaderWrite)) != 0;
+   if (writable ? !agx_metal_image_pbe(_image, _memory->va(), pbe, &atomic)
+                : !agx_metal_null_pbe(pbe)) {
+      log("newTexture: the PBE descriptor did not pack");
+      return false;
+   }
+   if (!_device->addTexture(texture, &_heapIndex)) {
+      log("newTexture: the texture heap is full");
+      return false;
+   }
+   _hasHeapIndex = true;
+   agx_metal_texture_record(_record, texture, pbe, _heapIndex, atomic);
+   return true;
+}
+
+std::shared_ptr<Indium::Device> Texture::device() { return _device; }
+size_t Texture::allocatedSize() { return _memory->size(); }
+Indium::HazardTrackingMode Texture::hazardTrackingMode() const { return _hazardTrackingMode; }
+Indium::TextureType Texture::textureType() const { return _descriptor.textureType; }
+Indium::PixelFormat Texture::pixelFormat() const { return _descriptor.pixelFormat; }
+size_t Texture::width() const { return _descriptor.width; }
+size_t Texture::height() const { return _descriptor.height; }
+size_t Texture::depth() const { return _descriptor.depth; }
+size_t Texture::mipmapLevelCount() const { return _descriptor.mipmapLevelCount; }
+size_t Texture::arrayLength() const { return _descriptor.arrayLength; }
+size_t Texture::sampleCount() const { return _descriptor.sampleCount; }
+bool Texture::framebufferOnly() const { return false; }
+Indium::TextureUsage Texture::usage() const { return _descriptor.usage; }
+bool Texture::allowGPUOptimizedContents() const { return _descriptor.allowGPUOptimizedContents; }
+bool Texture::shareable() const { return false; }
+Indium::TextureSwizzleChannels Texture::swizzle() const { return _descriptor.swizzle; }
+
+std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Texture::newTextureView");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat, Indium::TextureType, const Indium::Range<size_t> &, const Indium::Range<size_t> &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Texture::newTextureView (type, levels, layers)");
+   return nullptr;
+}
+
+std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat, Indium::TextureType, const Indium::Range<size_t> &, const Indium::Range<size_t> &, const Indium::TextureSwizzleChannels &) {
+   INDIUM_AGX_NOT_IMPLEMENTED("Texture::newTextureView (type, levels, layers, swizzle)");
+   return nullptr;
+}
+
+/* The interface's contract (texture.hpp, and deps/indium texture.cpp
+ * uploadRegion/downloadRegion): host access only to a managed or shared
+ * texture, a region inside the level, rows at least a region's row apart,
+ * for getBytes whole texels a row and whole rows an image; std::runtime_error
+ * otherwise. A 2D texture's region is one image deep at z 0; a slice
+ * selects the array layer. */
+void Texture::checkCopy(const char *method, const Indium::Region &region, size_t level, size_t slice,
+                        size_t bytesPerRow, size_t bytesPerImage, bool reading) const {
+   const std::string name(method);
+   if (_storageMode != Indium::StorageMode::Managed && _storageMode != Indium::StorageMode::Shared)
+      throw std::runtime_error("Invalid usage of " + name + " on non-managed and non-shared texture");
+   if (level >= _descriptor.mipmapLevelCount || slice >= _descriptor.arrayLength)
+      throw std::runtime_error("Invalid level or slice for " + name);
+   const size_t levelWidth = std::max<size_t>(_descriptor.width >> level, 1);
+   const size_t levelHeight = std::max<size_t>(_descriptor.height >> level, 1);
+   if (region.origin.z != 0 || region.size.depth > 1 ||
+       region.origin.x > levelWidth || region.size.width > levelWidth - region.origin.x ||
+       region.origin.y > levelHeight || region.size.height > levelHeight - region.origin.y)
+      throw std::runtime_error("Invalid region for " + name);
+   const size_t texel = agx_metal_image_texel_size(_image);
+   if (bytesPerRow < region.size.width * texel && region.size.height > 1)
+      throw std::runtime_error("Invalid bytesPerRow for " + name + ": shorter than a row of the region");
+   if (reading && bytesPerRow % texel != 0)
+      throw std::runtime_error("Invalid bytesPerRow for getBytes: not a whole number of texels");
+   if (reading && bytesPerImage != 0 && bytesPerRow != 0 && bytesPerImage % bytesPerRow != 0)
+      throw std::runtime_error("Invalid bytesPerImage for getBytes: not a whole number of rows");
+}
+
+void Texture::replaceRegion(Indium::Region region, size_t mipmapLevel, const void *bytes, size_t bytesPerRow) {
+   replaceRegion(region, mipmapLevel, 0, bytes, bytesPerRow, 0);
+}
+
+void Texture::replaceRegion(Indium::Region region, size_t mipmapLevel, size_t slice, const void *bytes,
+                            size_t bytesPerRow, size_t bytesPerImage) {
+   checkCopy("replaceRegion", region, mipmapLevel, slice, bytesPerRow, bytesPerImage, false);
+   if (!region.size.width || !region.size.height || !region.size.depth)
+      return;
+   /* one row: its pitch does not matter */
+   const size_t pitch = region.size.height > 1 ? bytesPerRow
+                                               : region.size.width * agx_metal_image_texel_size(_image);
+   agx_metal_image_upload(_image, _memory->map(), unsigned(mipmapLevel), unsigned(slice),
+                          unsigned(region.origin.x), unsigned(region.origin.y),
+                          unsigned(region.size.width), unsigned(region.size.height), bytes, pitch);
+}
+
+void Texture::getBytes(Indium::Region region, size_t mipmapLevel, void *bytes, size_t bytesPerRow) {
+   getBytes(region, mipmapLevel, 0, bytes, bytesPerRow, 0);
+}
+
+void Texture::getBytes(Indium::Region region, size_t mipmapLevel, size_t slice, void *bytes,
+                       size_t bytesPerRow, size_t bytesPerImage) {
+   checkCopy("getBytes", region, mipmapLevel, slice, bytesPerRow, bytesPerImage, true);
+   if (!region.size.width || !region.size.height || !region.size.depth)
+      return;
+   const size_t pitch = region.size.height > 1 ? bytesPerRow
+                                               : region.size.width * agx_metal_image_texel_size(_image);
+   agx_metal_image_download(_image, _memory->map(), unsigned(mipmapLevel), unsigned(slice),
+                            unsigned(region.origin.x), unsigned(region.origin.y),
+                            unsigned(region.size.width), unsigned(region.size.height), bytes, pitch);
+}
+
+/* -- sampler states ------------------------------------------------------- */
+
+std::shared_ptr<Indium::SamplerState> Device::newSamplerState(const Indium::SamplerDescriptor &descriptor) {
+   if (!_samplerHeap.valid()) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newSamplerState without the sampler heap");
+      return nullptr;
+   }
+   struct agx_metal_sampler_info info = {};
+   info.min_filter = unsigned(descriptor.minFilter);
+   info.mag_filter = unsigned(descriptor.magFilter);
+   info.mip_filter = unsigned(descriptor.mipFilter);
+   info.address[0] = unsigned(descriptor.sAddressMode);
+   info.address[1] = unsigned(descriptor.tAddressMode);
+   info.address[2] = unsigned(descriptor.rAddressMode);
+   info.border_color = unsigned(descriptor.borderColor);
+   info.compare_function = unsigned(descriptor.compareFunction);
+   info.max_anisotropy = unsigned(std::min<size_t>(descriptor.maxAnisotropy, 16));
+   info.lod_min_clamp = descriptor.lodMinClamp;
+   info.lod_max_clamp = descriptor.lodMaxClamp;
+   info.normalized_coordinates = descriptor.normalizedCoordinates;
+
+   uint8_t packed[AGX_METAL_SAMPLER_MAX_BYTES] = {};
+   const char *why = nullptr;
+   if (agx_metal_sampler_size() > sizeof(packed) || !agx_metal_sampler(&info, packed, &why)) {
+      log("newSamplerState: %s", why ? why : "sampler heap elements too large");
+      return nullptr;
+   }
+   uint32_t index;
+   if (!acquireSampler(packed, &index)) {
+      log("newSamplerState: the sampler heap is full");
+      return nullptr;
+   }
+   return std::make_shared<SamplerState>(shared_from_this(), descriptor, index, packed);
+}
+
+SamplerState::SamplerState(std::shared_ptr<Device> device, const Indium::SamplerDescriptor &descriptor,
+                           uint32_t heapIndex, const uint8_t *packed)
+   : _device(std::move(device)), _descriptor(descriptor), _heapIndex(heapIndex) {
+   agx_metal_sampler_record(_record, packed, uint16_t(heapIndex));
+}
+
+SamplerState::~SamplerState() {
+   _device->releaseSampler(_heapIndex);
+}
+
+std::shared_ptr<Indium::Device> SamplerState::device() { return _device; }

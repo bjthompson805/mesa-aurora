@@ -10,9 +10,10 @@
  *
  * The compute subset is implemented: the device, buffers, libraries from
  * .metallib bytes, kernels, compute pipelines, queues, command buffers and
- * compute encoders. Everything else fails loudly: it returns nullptr, false
- * or nothing and says "indium-agx: <method> not implemented yet" on stderr,
- * once per method.
+ * compute encoders, and textures (2D and 2D arrays, GPU tiled) and sampler
+ * states for compute (texture.cpp). Everything else fails loudly: it returns
+ * nullptr, false or nothing and says "indium-agx: <method> not implemented
+ * yet" on stderr, once per method.
  */
 
 #pragma once
@@ -27,9 +28,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "../agx_metal_runtime.h"
+#include "../agx_metal_texture.h"
 
 /* Says once per call site that METHOD is not implemented. */
 #define INDIUM_AGX_NOT_IMPLEMENTED(method)                                     \
@@ -42,6 +45,19 @@
 namespace IndiumAgx {
    /* "indium-agx: " and the message, on stderr */
    void log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+   inline Indium::StorageMode storageModeOf(Indium::ResourceOptions options) {
+      return static_cast<Indium::StorageMode>((static_cast<size_t>(options) >> 4) & 0xf);
+   }
+
+   inline Indium::HazardTrackingMode hazardTrackingModeOf(Indium::ResourceOptions options) {
+      auto mode = static_cast<Indium::HazardTrackingMode>((static_cast<size_t>(options) >> 8) & 0x3);
+      /* Default resolves to tracked for a resource not made from a heap
+       * (resource.hpp hazardTrackingMode) */
+      return mode == Indium::HazardTrackingMode::HazardTrackingModeDefault
+                ? Indium::HazardTrackingMode::HazardTrackingModeTracked
+                : mode;
+   }
 
    class Device;
    class CommandQueue;
@@ -66,6 +82,32 @@ namespace IndiumAgx {
       struct agx_metal_bo _bo;
    };
 
+   /* A device-wide descriptor heap the GPU indexes, Honeykrisp's
+    * hk_descriptor_table in one BO: fixed elements, freed indices reused
+    * first, a freed entry zeroed. */
+   class DescriptorHeap {
+   public:
+      DescriptorHeap() = default;
+      DescriptorHeap(const DescriptorHeap &) = delete;
+      DescriptorHeap &operator=(const DescriptorHeap &) = delete;
+
+      bool init(struct agx_device *dev, unsigned elementSize, uint32_t capacity, const char *label);
+      void finish(struct agx_device *dev);
+      /* SIZE == the element size; false when full */
+      bool add(const void *data, uint32_t *index);
+      void remove(uint32_t index);
+      uint64_t va() const { return _bo.va; }
+      bool valid() const { return _bo.bo != nullptr; }
+
+   private:
+      std::mutex _mutex;
+      struct agx_metal_bo _bo {};
+      unsigned _elementSize = 0;
+      uint32_t _capacity = 0;
+      uint32_t _next = 0;
+      std::vector<uint32_t> _free;
+   };
+
    class Device : public Indium::Device, public std::enable_shared_from_this<Device> {
    public:
       Device(struct agx_device *dev);
@@ -75,6 +117,17 @@ namespace IndiumAgx {
       /* buffer memory accounting */
       void allocated(size_t bytes);
       void released(size_t bytes);
+
+      /* the heaps every launch's uniforms point at (agx_metal_dispatch.h) */
+      uint64_t textureHeapVa() const { return _textureHeap.va(); }
+      uint64_t samplerHeapVa() const { return _samplerHeap.va(); }
+      /* a texture descriptor's heap entry */
+      bool addTexture(const void *descriptor, uint32_t *index);
+      void removeTexture(uint32_t index);
+      /* a sampler descriptor's heap entry, shared by equal samplers
+       * (hk_sampler_heap_add / hk_sampler_heap_remove) */
+      bool acquireSampler(const void *descriptor, uint32_t *index);
+      void releaseSampler(uint32_t index);
 
       std::string name() const override;
       uint32_t vendorID() const override;
@@ -142,6 +195,90 @@ namespace IndiumAgx {
       std::mutex _pollMutex;
       std::condition_variable _pollCondition;
       bool _wakeup = false;
+
+      DescriptorHeap _textureHeap;
+      DescriptorHeap _samplerHeap;
+      /* the sampler heap's entries by their packed word, with their users */
+      struct SharedSampler {
+         uint32_t index;
+         uint32_t users;
+      };
+      std::mutex _samplersMutex;
+      std::unordered_map<uint64_t, SharedSampler> _samplers;
+   };
+
+   class Texture : public Indium::Texture, public std::enable_shared_from_this<Texture> {
+   public:
+      Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor &descriptor,
+              struct agx_metal_image *image, std::unique_ptr<GpuMemory> memory);
+      ~Texture() override;
+      /* the descriptors and the heap entry; false (logged) on failure */
+      bool init();
+
+      std::shared_ptr<Indium::Device> device() override;
+      size_t allocatedSize() override;
+      Indium::HazardTrackingMode hazardTrackingMode() const override;
+
+      Indium::TextureType textureType() const override;
+      Indium::PixelFormat pixelFormat() const override;
+      size_t width() const override;
+      size_t height() const override;
+      size_t depth() const override;
+      size_t mipmapLevelCount() const override;
+      size_t arrayLength() const override;
+      size_t sampleCount() const override;
+      bool framebufferOnly() const override;
+      Indium::TextureUsage usage() const override;
+      bool allowGPUOptimizedContents() const override;
+      bool shareable() const override;
+      Indium::TextureSwizzleChannels swizzle() const override;
+
+      std::shared_ptr<Indium::Texture> newTextureView(Indium::PixelFormat pixelFormat) override;
+      std::shared_ptr<Indium::Texture> newTextureView(Indium::PixelFormat pixelFormat, Indium::TextureType textureType, const Indium::Range<size_t> &levels, const Indium::Range<size_t> &layers) override;
+      std::shared_ptr<Indium::Texture> newTextureView(Indium::PixelFormat pixelFormat, Indium::TextureType textureType, const Indium::Range<size_t> &levels, const Indium::Range<size_t> &layers, const Indium::TextureSwizzleChannels &swizzle) override;
+
+      void replaceRegion(Indium::Region region, size_t mipmapLevel, const void *bytes, size_t bytesPerRow) override;
+      void replaceRegion(Indium::Region region, size_t mipmapLevel, size_t slice, const void *bytes, size_t bytesPerRow, size_t bytesPerImage) override;
+      void getBytes(Indium::Region region, size_t mipmapLevel, void *bytes, size_t bytesPerRow) override;
+      void getBytes(Indium::Region region, size_t mipmapLevel, size_t slice, void *bytes, size_t bytesPerRow, size_t bytesPerImage) override;
+
+      Indium::StorageMode storageMode() const { return _storageMode; }
+      /* the argument table's record (agx_metal_texture_record) */
+      const uint8_t *record() const { return _record; }
+
+   private:
+      /* the rows of REGION at LEVEL and SLICE, checked; throws */
+      void checkCopy(const char *method, const Indium::Region &region, size_t level, size_t slice,
+                     size_t bytesPerRow, size_t bytesPerImage, bool reading) const;
+
+      std::shared_ptr<Device> _device;
+      Indium::TextureDescriptor _descriptor;
+      struct agx_metal_image *_image;
+      std::unique_ptr<GpuMemory> _memory;
+      Indium::StorageMode _storageMode;
+      Indium::HazardTrackingMode _hazardTrackingMode;
+      bool _hasHeapIndex = false;
+      uint32_t _heapIndex = 0;
+      uint8_t _record[AGX_METAL_TEXTURE_RECORD_BYTES] = {};
+   };
+
+   class SamplerState : public Indium::SamplerState {
+   public:
+      SamplerState(std::shared_ptr<Device> device, const Indium::SamplerDescriptor &descriptor,
+                   uint32_t heapIndex, const uint8_t *packed);
+      ~SamplerState() override;
+
+      std::shared_ptr<Indium::Device> device() override;
+
+      const Indium::SamplerDescriptor &descriptor() const { return _descriptor; }
+      /* the argument table's record (agx_metal_sampler_record) */
+      const uint8_t *record() const { return _record; }
+
+   private:
+      std::shared_ptr<Device> _device;
+      Indium::SamplerDescriptor _descriptor;
+      uint32_t _heapIndex;
+      uint8_t _record[AGX_METAL_SAMPLER_RECORD_BYTES] = {};
    };
 
    class Buffer : public Indium::Buffer, public std::enable_shared_from_this<Buffer> {
@@ -400,13 +537,16 @@ namespace IndiumAgx {
    private:
       struct Dispatch {
          std::shared_ptr<ComputePipelineState> pipeline;
-         std::vector<uint8_t> table; /* the table's buffer and constant slots */
+         std::vector<uint8_t> table; /* the table's bound slots (_tableUsed bytes) */
          uint32_t grid[3];
          uint32_t threads[3];
          bool inThreadgroups;
       };
       void record(Indium::Size grid, Indium::Size threads, bool inThreadgroups, const char *method);
       void bindAddress(size_t index, uint64_t va, uint64_t length);
+      /* SIZE bytes of the table at OFFSET (a record), extending what the
+       * dispatches snapshot */
+      void writeTable(unsigned offset, const void *data, size_t size);
 
       std::shared_ptr<Device> _device;
       std::shared_ptr<CommandBuffer> _commandBuffer;
@@ -414,10 +554,16 @@ namespace IndiumAgx {
       bool _ended = false;
 
       std::shared_ptr<ComputePipelineState> _pipeline;
-      /* the table's buffer and constant slots, as the next dispatch sees them */
+      /* the table's buffer, constant, texture and sampler slots, as the next
+       * dispatch sees them; a dispatch copies the first _tableUsed bytes, the
+       * rest of its table is zero (texture heap entry 0, the null texture;
+       * sampler heap entry 0, the texel-fetch sampler) */
       std::vector<uint8_t> _table;
+      size_t _tableUsed;
       std::vector<std::shared_ptr<Buffer>> _buffers;
       std::vector<size_t> _offsets;
+      std::vector<std::shared_ptr<Texture>> _textures;
+      std::vector<std::shared_ptr<SamplerState>> _samplers;
       std::vector<Dispatch> _dispatches;
       std::vector<std::shared_ptr<void>> _retained;
    };

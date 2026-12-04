@@ -37,9 +37,35 @@ Device::Device(struct agx_device *dev) : _dev(dev) {
    _name = agx_metal_device_name(dev);
    agx_metal_device_uuid(dev, _uuid.data());
    _heapSize = agx_metal_gpu_heap_size();
+
+   /* The device-wide texture and sampler heaps every texture and sampler
+    * state takes an entry of, as hk_device.c:1213-1235 makes them for the
+    * M5: 32-byte native texture descriptors with the null texture at entry
+    * 0, and native samplers with the reserved texel-fetch sampler at entry 0
+    * (hk_init_sampler_heap, hk_device.c:265-311, 2048 of them on the M5).
+    * The texture heap holds 65536 (my choice: hk reserves 2^20 entries of VA,
+    * HK_MAX_DESCRIPTORS, and backs them in 256 KiB chunks as they are used;
+    * this is one 2 MiB BO). */
+   uint8_t nullTexture[AGX_METAL_TEXTURE_DESCRIPTOR_BYTES];
+   uint8_t txfSampler[AGX_METAL_SAMPLER_MAX_BYTES] = {};
+   uint32_t nullIndex = UINT32_MAX, txfIndex = UINT32_MAX;
+   const bool heaps =
+      _textureHeap.init(dev, AGX_METAL_TEXTURE_DESCRIPTOR_BYTES, 65536, "Metal texture heap") &&
+      agx_metal_null_texture(nullTexture) && _textureHeap.add(nullTexture, &nullIndex) &&
+      agx_metal_sampler_size() <= sizeof(txfSampler) &&
+      _samplerHeap.init(dev, agx_metal_sampler_size(), 2048, "Metal sampler heap") &&
+      agx_metal_txf_sampler(txfSampler) && _samplerHeap.add(txfSampler, &txfIndex) &&
+      nullIndex == 0 && txfIndex == 0;
+   if (!heaps) {
+      log("the texture and sampler heaps could not be made: no textures or samplers");
+      _textureHeap.finish(dev);
+      _samplerHeap.finish(dev);
+   }
 }
 
 Device::~Device() {
+   _textureHeap.finish(_dev);
+   _samplerHeap.finish(_dev);
    agx_metal_device_close(_dev);
 }
 
@@ -222,19 +248,6 @@ std::shared_ptr<Indium::ComputePipelineState> Device::newComputePipelineState(st
    return newComputePipelineState(descriptor, options, std::move(reflection));
 }
 
-static Indium::StorageMode storageModeOf(Indium::ResourceOptions options) {
-   return static_cast<Indium::StorageMode>((static_cast<size_t>(options) >> 4) & 0xf);
-}
-
-static Indium::HazardTrackingMode hazardTrackingModeOf(Indium::ResourceOptions options) {
-   auto mode = static_cast<Indium::HazardTrackingMode>((static_cast<size_t>(options) >> 8) & 0x3);
-   /* Default resolves to tracked for a resource not made from a heap
-    * (resource.hpp hazardTrackingMode) */
-   return mode == Indium::HazardTrackingMode::HazardTrackingModeDefault
-             ? Indium::HazardTrackingMode::HazardTrackingModeTracked
-             : mode;
-}
-
 std::shared_ptr<Indium::Buffer> Device::newBuffer(size_t length, Indium::ResourceOptions options) {
    const auto storage = storageModeOf(options);
    if (storage == Indium::StorageMode::Memoryless) {
@@ -307,10 +320,7 @@ std::shared_ptr<Indium::Library> Device::newLibrary(const void *, size_t, const 
    return nullptr;
 }
 
-std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescriptor &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture");
-   return nullptr;
-}
+/* Device::newTexture and Device::newSamplerState: texture.cpp */
 
 std::shared_ptr<Indium::Heap> Device::newHeap(const Indium::HeapDescriptor &) {
    INDIUM_AGX_NOT_IMPLEMENTED("Device::newHeap");
@@ -333,11 +343,6 @@ bool Device::supportsDMABufImport() const {
 
 std::shared_ptr<Indium::Texture> Device::newTextureWithDMABuf(const Indium::TextureDescriptor &, int, uint64_t, uint64_t) {
    INDIUM_AGX_NOT_IMPLEMENTED("Device::newTextureWithDMABuf");
-   return nullptr;
-}
-
-std::shared_ptr<Indium::SamplerState> Device::newSamplerState(const Indium::SamplerDescriptor &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::newSamplerState");
    return nullptr;
 }
 
