@@ -1,0 +1,225 @@
+/*
+ * Copyright 2026 the m5-metal authors
+ * SPDX-License-Identifier: MIT
+ *
+ * Rendering on the M5 for Metal: render pipelines (a vertex and a fragment
+ * function linked for a vertex descriptor and attachment formats) and render
+ * passes (attachments with their load and store actions, then draws), built
+ * the way Honeykrisp renders on M5 (src/asahi/vulkan; metal_draw.c walks the
+ * same path for one test pass and cites hk's sources step by step). The
+ * caller owns GPU memory through an allocator, fills the per-stage argument
+ * tables (agx_metal.h) and submits the pass's render command with
+ * agx_metal_submit_commands().
+ *
+ * v1 (what metal_draw has proven on the GPU, generalized): one colour target
+ * and an optional Depth32Float attachment, one sample, any number of draws,
+ * indexed or not, instanced. Anything else is refused with a reason, never
+ * approximated.
+ */
+
+#ifndef AGX_METAL_RENDER_H
+#define AGX_METAL_RENDER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "util/format/u_formats.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct agx_device;
+struct agx_metal_shader;
+struct ail_layout;
+
+/* GPU memory for the render code. KIND says where it must live: the USC
+ * window (shader-visible code and state the USC reads), executable (state
+ * loader programs), or anywhere. Returns the GPU address and the CPU mapping
+ * in *cpu, or 0. Memory must stay valid until the pass's work completes. */
+enum agx_metal_mem_kind {
+   AGX_METAL_MEM_DATA,
+   AGX_METAL_MEM_USC,
+   AGX_METAL_MEM_PROGRAM,
+};
+
+struct agx_metal_allocator {
+   void *ctx;
+   uint64_t (*alloc)(void *ctx, enum agx_metal_mem_kind kind, size_t size,
+                     unsigned align, void **cpu);
+};
+
+/* --- the render context: one per device ---------------------------------- */
+
+/* The device's shared render state: the tile (clear/load/store) shader
+ * cache (agx_bg_eot), the texel-fetch sampler table a load reads through
+ * (hk's rodata sampler, hk_device.c:116-180) and the occlusion query table
+ * every render command names (hk_device.c:1246-1248). */
+struct agx_metal_render_context;
+
+struct agx_metal_render_context *
+agx_metal_render_context_create(struct agx_device *dev, const char **why);
+void agx_metal_render_context_destroy(struct agx_metal_render_context *ctx);
+
+/* --- pipelines --------------------------------------------------------- */
+
+#define AGX_METAL_MAX_VERTEX_ATTRIBS 31
+#define AGX_METAL_MAX_VERTEX_BUFFERS 31
+
+struct agx_metal_vertex_attribute {
+   enum pipe_format format; /* PIPE_FORMAT_NONE: not given */
+   uint32_t offset;
+   uint32_t buffer; /* Metal buffer index */
+};
+
+struct agx_metal_vertex_layout {
+   uint32_t stride;
+   bool per_instance;
+   uint32_t step_rate; /* per-instance divisor */
+};
+
+struct agx_metal_blend {
+   bool enable;
+   uint8_t write_mask; /* bit 0 red .. bit 3 alpha */
+   /* pipe_blend_func / pipe_blendfactor values */
+   unsigned rgb_func, rgb_src, rgb_dst;
+   unsigned alpha_func, alpha_src, alpha_dst;
+};
+
+struct agx_metal_render_pipeline_desc {
+   const struct agx_metal_shader *vs, *fs;
+   struct agx_metal_vertex_attribute attributes[AGX_METAL_MAX_VERTEX_ATTRIBS];
+   struct agx_metal_vertex_layout layouts[AGX_METAL_MAX_VERTEX_BUFFERS];
+   enum pipe_format colour_format; /* PIPE_FORMAT_NONE: no colour target */
+   struct agx_metal_blend blend;
+   enum pipe_format depth_format;  /* PIPE_FORMAT_NONE or Z32_FLOAT */
+   unsigned samples;               /* 1 */
+};
+
+struct agx_metal_render_pipeline;
+
+struct agx_metal_render_pipeline *
+agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
+                                  const struct agx_metal_render_pipeline_desc *desc,
+                                  const char **why);
+void agx_metal_render_pipeline_destroy(struct agx_metal_render_pipeline *pipeline);
+
+/* Writes the pipeline's draw words (agx_metal.h AGX_METAL_DRAW_*: no epilog
+ * discard, the API sample mask, sample positions, the provoking vertex and
+ * the UVS index of every varying, which the vertex shader reads when it
+ * writes more than one) into an argument table (CPU mapping) the pipeline's
+ * draws use, vertex or fragment. */
+void agx_metal_render_pipeline_draw_words(const struct agx_metal_render_pipeline *pipeline,
+                                          void *table);
+
+/* --- passes ------------------------------------------------------------- */
+
+enum agx_metal_load { AGX_METAL_LOAD_DONT_CARE, AGX_METAL_LOAD, AGX_METAL_CLEAR };
+enum agx_metal_store { AGX_METAL_STORE_DONT_CARE, AGX_METAL_STORE };
+
+struct agx_metal_attachment {
+   const struct ail_layout *layout; /* NULL: none */
+   uint64_t base;                    /* the image's GPU address */
+   unsigned level, layer;
+   enum pipe_format format;          /* the view's format */
+   enum agx_metal_load load;
+   enum agx_metal_store store;
+   float clear_colour[4];
+   float clear_depth;
+};
+
+struct agx_metal_pass_desc {
+   struct agx_metal_attachment colour;
+   struct agx_metal_attachment depth;
+   uint32_t width, height; /* the render area: the attachments' size */
+};
+
+enum agx_metal_cull { AGX_METAL_CULL_NONE, AGX_METAL_CULL_FRONT, AGX_METAL_CULL_BACK };
+
+/* pipe_compare_func values for the depth test; enable false: no test */
+struct agx_metal_depth_state {
+   bool enable;
+   bool write;
+   unsigned compare;
+};
+
+struct agx_metal_draw {
+   const struct agx_metal_render_pipeline *pipeline;
+   /* the per-stage argument tables (agx_metal.h), already filled; the
+    * heaps their textures and samplers index (0 when unused) */
+   uint64_t vs_table, fs_table;
+   uint64_t texture_heap, sampler_heap;
+   /* the Metal vertex buffers the vertex descriptor names */
+   uint64_t vertex_buffer[AGX_METAL_MAX_VERTEX_BUFFERS];
+   uint32_t vertex_buffer_size[AGX_METAL_MAX_VERTEX_BUFFERS];
+   /* Metal's viewport (origin top-left, y down in window space) and
+    * scissor (whole target when width is 0) */
+   float viewport[6]; /* x, y, width, height, znear, zfar */
+   uint32_t scissor[4]; /* x, y, width, height */
+   enum agx_metal_cull cull;
+   bool front_ccw;
+   bool wireframe;
+   struct agx_metal_depth_state depth;
+   enum agx_metal_primitive {
+      AGX_METAL_PRIM_POINTS,
+      AGX_METAL_PRIM_LINES,
+      AGX_METAL_PRIM_LINE_STRIP,
+      AGX_METAL_PRIM_TRIANGLES,
+      AGX_METAL_PRIM_TRIANGLE_STRIP,
+   } primitive;
+   uint32_t vertex_start, vertex_count;
+   uint32_t instance_count, base_instance;
+   /* indexed draws: index_size 2 or 4 (0: not indexed) */
+   unsigned index_size;
+   uint64_t index_buffer;
+   uint32_t index_buffer_size;
+   uint32_t index_count;
+   int32_t base_vertex;
+};
+
+struct agx_metal_pass;
+
+struct agx_metal_pass *agx_metal_pass_begin(struct agx_metal_render_context *ctx,
+                                            const struct agx_metal_allocator *alloc,
+                                            const struct agx_metal_pass_desc *desc,
+                                            const char **why);
+bool agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *draw,
+                         const char **why);
+/* Ends the pass: its render command (header and payload, ready for
+ * agx_metal_submit_commands). The pass is freed. */
+struct agx_metal_command;
+bool agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
+                        const char **why);
+void agx_metal_pass_abort(struct agx_metal_pass *pass);
+
+/* --- submission --------------------------------------------------------- */
+
+/* One command of a submission, in order: a render pass's command (from
+ * agx_metal_pass_end) or a compute stream. */
+struct agx_metal_command {
+   bool render;
+   /* render: the payload agx_metal_pass_end built (resources and command,
+    * malloc'd; agx_metal_command_fini frees it) */
+   uint8_t *payload;
+   size_t payload_size;
+   /* compute */
+   uint64_t cdm_base, cdm_end;
+   const void *compute_resources; /* struct agx_metal_compute_resources */
+   unsigned nr_compute_resources;
+};
+
+void agx_metal_command_fini(struct agx_metal_command *cmd);
+
+/* Submits COMMANDS in order, each waiting for every earlier one (hk's
+ * serialized barriers), signalling OUT_SYNCOBJ when all are done. Returns
+ * 0 or a negative errno. */
+int agx_metal_submit_commands(struct agx_device *dev, uint32_t queue_id,
+                              const struct agx_metal_command *commands,
+                              unsigned count, uint32_t out_syncobj);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

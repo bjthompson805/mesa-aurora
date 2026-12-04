@@ -19,12 +19,8 @@ endif
 
 libindium_agx = shared_library(
   'indium_agx',
-  files('base.cpp', 'device.cpp', 'command.cpp', 'texture.cpp',
-        # textures and samplers: their layouts and descriptors (C, Mesa's
-        # internals), with Honeykrisp's M5 texture, PBE and sampler packers
-        # (no Vulkan types), as metal_run links them
-        '../agx_metal_texture.c',
-        '../../vulkan/hk_native_descriptor_pack.c', '../../vulkan/hk_native_sampler.c'),
+  # textures, samplers and rendering come with libasahi_metal
+  files('base.cpp', 'device.cpp', 'command.cpp', 'texture.cpp'),
   include_directories : [inc_indium, inc_include, inc_src, libasahi_lib_includes],
   link_with : [libasahi_metal, libasahi_compiler, libasahi_lib, libasahi_layout],
   # agx_helpers.h's generated headers (libagx_shaders.h); libasahi_lib has

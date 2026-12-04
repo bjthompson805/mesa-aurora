@@ -1584,6 +1584,15 @@ main(int argc, char **argv)
       struct agx_ppp_hal300_graphics_core state;
       if (!agx_ppp_hal300_graphics_core_pack(CHIP, &fields, &state))
          FAIL("HAL300 graphics core refused");
+      if (getenv("AGX_METAL_DUMP_VDM")) { /* as agx_metal_render.c (debugging) */
+         fprintf(stderr, "agx_metal: graphics core:");
+         for (unsigned i = 0; i + 4 <= sizeof(state.bytes); i += 4) {
+            uint32_t w;
+            memcpy(&w, state.bytes + i, 4);
+            fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", w);
+         }
+         fprintf(stderr, "\n");
+      }
       /* 9811-9827: every record (none latched yet), from a 64-byte aligned
        * VDM pool upload */
       const uint64_t upload = arena_upload(&vdm_state, state.bytes, sizeof(state.bytes), 64);
@@ -1781,6 +1790,15 @@ main(int argc, char **argv)
     * no exact prior (the command's legacy size) */
    struct drm_asahi_cmd_header ch = agx_cmd_header(false, 0, 0);
    ch.size = hk_drm_render_command_size(true, false);
+   if (getenv("AGX_METAL_DUMP_VDM")) {
+      fprintf(stderr, "agx_metal: render command:");
+      for (unsigned i = 0; i + 4 <= ch.size; i += 4) {
+         uint32_t w;
+         memcpy(&w, (uint8_t *)&cmd + i, 4);
+         fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", w);
+      }
+      fprintf(stderr, "\n");
+   }
    memcpy(payload + len, &ch, sizeof(ch));
    len += sizeof(ch);
    memcpy(payload + len, &cmd, ch.size);

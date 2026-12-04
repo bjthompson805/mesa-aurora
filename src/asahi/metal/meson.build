@@ -11,12 +11,16 @@
 libasahi_metal = static_library(
   'asahi_metal',
   files('agx_metal_lower.c', 'agx_metal_compile.c', 'agx_metal_dispatch.c',
-        'agx_metal_runtime.c'),
+        'agx_metal_runtime.c', 'agx_metal_texture.c', 'agx_metal_render.c',
+        # Honeykrisp's M5 texture, PBE and sampler packers and render-command
+        # helpers (no Vulkan types), shared by everything below
+        '../vulkan/hk_native_descriptor_pack.c', '../vulkan/hk_native_sampler.c',
+        '../vulkan/hk_drm_render_core.c'),
   # agx_device.h's libagx headers only: libasahi_lib has libagx's code
   include_directories : [inc_include, inc_src, libasahi_lib_includes,
                          include_directories('../libagx')],
   dependencies : [idep_nir, idep_mesautil, idep_air, idep_agx_opcodes_h,
-                  idep_agx_pack, dep_libdrm],
+                  idep_agx_pack, idep_libagx_shaders_h, dep_libdrm],
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )
@@ -28,9 +32,7 @@ executable('air_agx', files('air_agx.c'),
   build_by_default : false)
 
 # one Metal kernel on the M5 through agxdrm (the first end-to-end check)
-executable('metal_run', files('metal_run.c',
-    # Honeykrisp's M5 texture and sampler descriptor packers (no Vulkan types)
-    '../vulkan/hk_native_descriptor_pack.c', '../vulkan/hk_native_sampler.c'),
+executable('metal_run', files('metal_run.c'),
   include_directories : [inc_include, inc_src, libasahi_lib_includes],
   dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h,
                   idep_libagx, idep_libagx_shaders_h, idep_agx_pack, dep_libdrm],
@@ -45,10 +47,15 @@ if get_option('indium-include-dir') != ''
 endif
 
 # one triangle on the M5 through agxdrm, drawn as Honeykrisp draws on M5
-executable('metal_draw', files('metal_draw.c',
-    # Honeykrisp's M5 PBE packer and render-command helpers (no Vulkan types)
-    '../vulkan/hk_native_descriptor_pack.c', '../vulkan/hk_drm_render_core.c',
-    '../vulkan/hk_native_sampler.c'),
+executable('metal_draw', files('metal_draw.c'),
+  include_directories : [inc_include, inc_src, libasahi_lib_includes],
+  dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h,
+                  idep_libagx, idep_libagx_shaders_h, idep_agx_pack, dep_libdrm],
+  link_with : [libasahi_metal, libasahi_compiler, libasahi_lib, libasahi_layout],
+  build_by_default : false)
+
+# the render API (agx_metal_render.h) on the M5: two passes, LOAD, indexed
+executable('metal_pass', files('metal_pass.c'),
   include_directories : [inc_include, inc_src, libasahi_lib_includes],
   dependencies : [idep_mesautil, idep_nir, idep_air, idep_agx_opcodes_h,
                   idep_libagx, idep_libagx_shaders_h, idep_agx_pack, dep_libdrm],

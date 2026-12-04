@@ -1,0 +1,1580 @@
+/*
+ * Copyright 2026 the m5-metal authors
+ * SPDX-License-Identifier: MIT
+ *
+ * Rendering on the M5 for Metal (agx_metal_render.h): the steps metal_draw.c
+ * proved on the GPU for one pass, with hk's sources cited there and here,
+ * made into pipelines, passes and draws. hk: src/asahi/vulkan.
+ */
+
+#include "agx_metal_render.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
+#include "agx_metal.h"
+#include "agx3_graphics_program.h"
+#include "asahi/layout/layout.h"
+#include "asahi/lib/agx_abi.h"
+#include "asahi/lib/agx_bg_eot.h"
+#include "asahi/lib/agx_bg_eot_key.h"
+#include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_device.h"
+#include "asahi/lib/agx_helpers.h"
+#include "asahi/lib/agx_ioto_program_core.h"
+#include "asahi/lib/agx_linker.h"
+#include "asahi/lib/agx_m5_va.h"
+#include "asahi/lib/agx_ppp.h"
+#include "asahi/lib/agx_ppp_hal200_graphics_core.h"
+#include "asahi/lib/agx_ppp_hal300_depth_bias_scissor_core.h"
+#include "asahi/lib/agx_ppp_hal300_depth_stencil_core.h"
+#include "asahi/lib/agx_ppp_hal300_graphics_core.h"
+#include "asahi/lib/agx_ppp_viewport_payload_core.h"
+#include "asahi/lib/agx_ppp_w_clamp_cull2_core.h"
+#include "asahi/lib/agx_tilebuffer.h"
+#include "asahi/lib/agx_uvs.h"
+#include "asahi/lib/agx_vdm_barrier_core.h"
+#include "asahi/lib/agx_vdm_index_list_core.h"
+#include "asahi/lib/agx_vdm_state_update_core.h"
+#include "asahi/lib/agx_vdm_stream_terminate_core.h"
+#include "asahi/vulkan/hk_drm_render_core.h"
+#include "asahi/vulkan/hk_native_descriptor_pack.h"
+#include "asahi/vulkan/hk_native_sampler.h"
+#include "asahi/vulkan/hk_ppp_state.h"
+#include "compiler/nir/nir_builder.h"
+#include "drm-uapi/asahi_drm.h"
+#include "util/format/u_format.h"
+#include "util/ralloc.h"
+#include "util/u_dynarray.h"
+#include "util/u_math.h"
+
+#define CHIP AGX_CHIP_G17G
+
+#define REFUSE(...)                                                            \
+   do {                                                                        \
+      if (why)                                                                 \
+         *why = __VA_ARGS__;                                                   \
+      goto fail;                                                               \
+   } while (0)
+
+/* --- the render context ------------------------------------------------- */
+
+struct agx_metal_render_context {
+   struct agx_device *dev;
+   struct agx_bg_eot_cache bg_eot;
+   /* the texel-fetch sampler table a load reads through (hk_device.c:116-180) */
+   struct agx_bo *txf_sampler;
+   /* the occlusion query table (hk_device.c:1246-1248, hk_queue.c:357) */
+   struct agx_bo *occlusion;
+};
+
+static struct agx_bo *
+bo_map(struct agx_device *dev, size_t size, unsigned align, enum agx_bo_flags flags,
+       const char *label, void **map)
+{
+   struct agx_bo *bo = agx_bo_create(dev, size, align, flags, label);
+   if (!bo)
+      return NULL;
+   *map = agx_bo_map(bo);
+   if (!*map || !bo->va) {
+      agx_bo_unreference(dev, bo);
+      return NULL;
+   }
+   memset(*map, 0, size);
+   return bo;
+}
+
+struct agx_metal_render_context *
+agx_metal_render_context_create(struct agx_device *dev, const char **why)
+{
+   struct agx_metal_render_context *ctx = calloc(1, sizeof(*ctx));
+   if (!ctx) {
+      *why = "out of memory";
+      return NULL;
+   }
+   ctx->dev = dev;
+   agx_bg_eot_init(&ctx->bg_eot, dev);
+
+   const unsigned sampler_size = agx_chip_sampler_heap_element_size(CHIP);
+   struct hk_native_sampler_descriptor txf;
+   void *map;
+   ctx->txf_sampler = sampler_size && hk_pack_native_txf_sampler(CHIP, &txf)
+      ? bo_map(dev, sampler_size, 64, 0, "metal txf sampler", &map) : NULL;
+   if (ctx->txf_sampler)
+      memcpy(map, &txf, sampler_size);
+   ctx->occlusion = bo_map(dev, AGX_MAX_OCCLUSION_QUERIES * sizeof(uint64_t), 64, 0,
+                           "metal occlusion queries", &map);
+   if (!ctx->txf_sampler || !ctx->occlusion) {
+      *why = "render context allocation failed";
+      agx_metal_render_context_destroy(ctx);
+      return NULL;
+   }
+   return ctx;
+}
+
+void
+agx_metal_render_context_destroy(struct agx_metal_render_context *ctx)
+{
+   if (!ctx)
+      return;
+   agx_bg_eot_cleanup(&ctx->bg_eot);
+   if (ctx->txf_sampler)
+      agx_bo_unreference(ctx->dev, ctx->txf_sampler);
+   if (ctx->occlusion)
+      agx_bo_unreference(ctx->dev, ctx->occlusion);
+   free(ctx);
+}
+
+/* --- pipelines ---------------------------------------------------------- */
+
+struct agx_metal_render_pipeline {
+   struct agx_metal_render_context *ctx;
+   const struct agx_metal_shader *vs, *fs;
+   struct agx_metal_render_pipeline_desc desc;
+   /* the main parts' own code, for their promoted constants (hk keeps each
+    * shader's binary in the USC window, hk_shader.c:9813-9818) */
+   struct agx_bo *vs_code, *fs_code;
+   struct agx_linked_shader linked_vs, linked_fs;
+   struct agx_vdm_state_update_program_info vprogram;
+   struct agx_tilebuffer_layout tib;
+   struct agx_varyings_vs linked_varyings;
+   /* the coefficient bindings (USC memory), 0 without */
+   struct agx_bo *varyings_bo;
+   bool generate_primitive_id;
+   /* the provoking vertex the varyings were linked for */
+   unsigned provoking;
+   /* vertex attribute slots: the Metal attribute of each (the prolog's
+    * slots, the attributes read in order) */
+   unsigned nr_slots;
+   uint8_t slot_attribute[AGX_MAX_VBUFS];
+};
+
+/* A prolog or epilog part, as hk_get_prolog_epilog_locked
+ * (hk_cmd_draw.c:6768-6852) builds it. */
+static bool
+compile_part(struct agx_device *dev, void (*builder)(nir_builder *, const void *),
+             const void *key, bool preprocess_nir, bool stop, unsigned nr_samples,
+             struct agx_shader_part *part)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &agx_nir_options, NULL);
+   builder(&b, key);
+   if (preprocess_nir) /* hk_cmd_draw.c:6771 */
+      agx_preprocess_nir(b.shader);
+   struct agx_shader_key backend_key = { /* 6793-6798 */
+      .dev = agx_gather_device_key(dev),
+      .fs.nr_samples = nr_samples,
+      .secondary = true,
+      .no_stop = !stop,
+   };
+   if (b.shader->info.stage == MESA_SHADER_FRAGMENT) { /* 6838-6843 */
+      backend_key.fs.cf_base = 0;
+      if (b.shader->info.fs.uses_sample_shading)
+         backend_key.fs.inside_sample_loop = true;
+   }
+   memset(part, 0, sizeof(*part));
+   const bool compiled = agx_compile_shader_nir(b.shader, &backend_key, part);
+   ralloc_free(b.shader);
+   return compiled;
+}
+
+static struct agx_bo *
+upload_code(struct agx_device *dev, const struct agx_shader_part *part, const char *label)
+{
+   void *map;
+   struct agx_bo *bo = bo_map(dev, part->info.binary_size, 64,
+                              AGX_BO_EXEC | AGX_BO_LOW_VA, label, &map);
+   if (bo)
+      memcpy(map, part->binary, part->info.binary_size);
+   return bo;
+}
+
+static unsigned
+pipe_blend(unsigned v)
+{
+   return v;
+}
+
+struct agx_metal_render_pipeline *
+agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
+                                  const struct agx_metal_render_pipeline_desc *desc,
+                                  const char **why)
+{
+   struct agx_device *dev = ctx->dev;
+   struct agx_metal_render_pipeline *p = calloc(1, sizeof(*p));
+   struct agx_shader_part prolog = {0}, epilog = {0};
+   if (!p) {
+      *why = "out of memory";
+      return NULL;
+   }
+   p->ctx = ctx;
+   p->desc = *desc;
+   p->vs = desc->vs;
+   p->fs = desc->fs;
+   const struct agx_metal_shader *vs = desc->vs, *fs = desc->fs;
+   if (!vs || vs->stage != MESA_SHADER_VERTEX)
+      REFUSE("not a vertex function");
+   if (!fs || fs->stage != MESA_SHADER_FRAGMENT)
+      REFUSE("a render pipeline without a fragment function is not handled yet");
+   if (desc->samples > 1)
+      REFUSE("multisampling is not handled yet");
+   if (desc->depth_format != PIPE_FORMAT_NONE && desc->depth_format != PIPE_FORMAT_Z32_FLOAT)
+      REFUSE("depth formats other than Depth32Float are not handled yet");
+   if (desc->colour_format == PIPE_FORMAT_NONE)
+      REFUSE("a pipeline without a colour target is not handled yet");
+   if (vs->uvs.relocatable)
+      REFUSE("relocatable UVS layout not handled (hk_shader.c:9658-9664)");
+   if (fs->epilog.sample_shading)
+      REFUSE("sample shading is not handled yet");
+
+   /* the tilebuffer: hk_tilebuffer_layout's M5 branch (hk_cmd_draw.c:3516-
+    * 3548); the padded and scaled formats (hk_image.h:185-240) are the
+    * caller's view format here */
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {desc->colour_format};
+   p->tib = agx_build_tilebuffer_layout_resident(formats, 1, 1, false,
+                                                 AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+   if (agx_tilebuffer_spills(&p->tib))
+      REFUSE("spilled render targets are not handled yet");
+
+   p->vs_code = upload_code(dev, &vs->part, "metal VS code");
+   p->fs_code = upload_code(dev, &fs->part, "metal FS code");
+   if (!p->vs_code || !p->fs_code)
+      REFUSE("shader code allocation failed");
+
+   /* the vertex prolog and the link: hk_vs_link_key_build
+    * (hk_cmd_draw.c:10281-10341), hk_get_fast_linked_locked_vs (6903-6935) */
+   struct agx_vs_prolog_key prolog_key;
+   memset(&prolog_key, 0, sizeof(prolog_key));
+   prolog_key.hw = true;
+   prolog_key.uniform_base = AGX_METAL_VERTEX_UNIFORM_BASE;
+   /* my choice: hk takes the level from the Vulkan robustness features
+    * (10296-10302); Metal has none */
+   prolog_key.robustness.level = AGX_ROBUSTNESS_DISABLED;
+   prolog_key.robustness.soft_fault = agx_has_soft_fault(dev); /* 10303 */
+   prolog_key.static_vi = false; /* 10304: agx_metal_compile uses the prolog */
+   BITSET_COPY(prolog_key.component_mask, vs->attrib_components_read);
+   u_foreach_bit64(a, vs->attribs_read) {
+      const unsigned slot = util_bitcount64(vs->attribs_read & BITFIELD64_MASK(a));
+      if (a >= AGX_METAL_MAX_VERTEX_ATTRIBS || slot >= AGX_MAX_VBUFS)
+         REFUSE("vertex attribute out of range");
+      const struct agx_metal_vertex_attribute *attr = &desc->attributes[a];
+      if (attr->format == PIPE_FORMAT_NONE || attr->buffer >= AGX_METAL_MAX_VERTEX_BUFFERS)
+         REFUSE("the vertex descriptor lacks an attribute the vertex function reads");
+      const struct agx_metal_vertex_layout *layout = &desc->layouts[attr->buffer];
+      /* agx_fill_velem_keys (10248-10279) */
+      prolog_key.attribs[slot] = (struct agx_velem_key){
+         .format = attr->format,
+         .stride = layout->stride,
+         .divisor = layout->per_instance ? MAX2(layout->step_rate, 1) : 0,
+         .instanced = layout->per_instance,
+      };
+      p->slot_attribute[slot] = a;
+      p->nr_slots = MAX2(p->nr_slots, slot + 1);
+   }
+   if (p->nr_slots != vs->nr_vbos)
+      REFUSE("attribute slots disagree with the compiled vertex function");
+   if (!compile_part(dev, agx_nir_vs_prolog_raw, &prolog_key, false, false, 0, &prolog))
+      REFUSE("vertex prolog compile failed");
+   if (!agx_fast_link(&p->linked_vs, dev, false, (struct agx_shader_part *)&vs->part,
+                      &prolog, NULL, 0, NULL))
+      REFUSE("vertex link failed");
+
+   /* the vertex program variant: hk_shader.c:5683-5695, 4151-4172 */
+   const struct agx_g17p_vertex_compile_info vinfo = {
+      .hardware_vertex = true,
+      .has_preamble = vs->part.info.has_preamble,
+      /* graphics compile without a constant program (agx_metal_compile) */
+      .constant_program_allowed = false,
+      .preamble_staging_known = vs->part.info.agx3_preamble_staging_known,
+      .preamble_staging_halfs = vs->part.info.agx3_preamble_staging_halfs,
+      .nr_preamble_gprs = vs->part.info.nr_preamble_gprs,
+      .preamble_scratch_size = vs->part.info.preamble_scratch_size,
+      .uvs_written = vs->uvs.written,
+      .position_off = vs->uvs.group_offs[UVS_POSITION],
+      .varyings_off = vs->uvs.group_offs[UVS_VARYINGS],
+      .psiz_off = vs->uvs.group_offs[UVS_PSIZ],
+      .layer_viewport_off = vs->uvs.group_offs[UVS_LAYER_VIEWPORT],
+      .clip_off = vs->uvs.group_offs[UVS_CLIP_DIST],
+      .uvs_size = vs->uvs.size,
+      .user_size = vs->uvs.user_size,
+   };
+   if (!agx_g17p_vertex_program_info(CHIP, &vinfo, &p->vprogram) ||
+       p->vprogram.source_layout !=
+          AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT)
+      REFUSE("no vertex program variant (hk_cmd_buffer.c:2273-2277)");
+
+   /* the fragment epilog and the link: hk_fs_link_key_build (10411-10619),
+    * hk_get_fast_linked_locked_fs (7540-7708) */
+   struct agx_fs_epilog_key epilog_key;
+   memset(&epilog_key, 0, sizeof(epilog_key));
+   epilog_key.link = fs->epilog;
+   epilog_key.nr_samples = 1;
+   epilog_key.api_sample_mask = 1; /* 10416-10418: all samples, at one */
+   agx_fs_epilog_apply_device_policy(CHIP, &epilog_key); /* 10511 */
+   for (unsigned rt = 0; rt < 8; ++rt) /* 10542-10546: identity */
+      epilog_key.remap[rt] = rt;
+   epilog_key.native_imageblock = p->tib.native_imageblock; /* 10549-10553 */
+   epilog_key.max_sample_size_B = p->tib.max_sample_size_B;
+   epilog_key.resident_mask = p->tib.resident_mask;
+   epilog_key.max_bytes_per_tile = p->tib.max_bytes_per_tile;
+   epilog_key.max_samples_per_tile = p->tib.max_samples_per_tile;
+   epilog_key.rt_formats[0] = desc->colour_format;
+   const struct agx_metal_blend *bl = &desc->blend;
+   epilog_key.blend.rt[0] = (struct agx_blend_rt_key){ /* 10586-10618 */
+      .colormask = bl->write_mask,
+      .mode = bl->enable
+                 ? agx_pack_blend_standard(pipe_blend(bl->rgb_func), pipe_blend(bl->rgb_src),
+                                           pipe_blend(bl->rgb_dst), pipe_blend(bl->alpha_func),
+                                           pipe_blend(bl->alpha_src), pipe_blend(bl->alpha_dst))
+                 : agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+                                           PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
+                                           PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+   };
+   if (!compile_part(dev, agx_nir_fs_epilog, &epilog_key, true, true, 1, &epilog))
+      REFUSE("fragment epilog compile failed");
+   if (!agx_fast_link(&p->linked_fs, dev, true, (struct agx_shader_part *)&fs->part,
+                      NULL, &epilog, 0, NULL))
+      REFUSE("fragment link failed");
+
+   /* The varying layout: hk_flush_shaders (hk_cmd_draw.c:6553-6570) with the
+    * FS's flat and linear inputs (hk_shader.c:5025-5027), read off the linked
+    * FS's bindings */
+   const struct agx_varyings_fs *cf = &p->linked_fs.cf;
+   uint64_t perspective = 0, linear = 0;
+   for (unsigned i = 0; i < cf->nr_bindings; ++i) {
+      const struct agx_cf_binding *b = &cf->bindings[i];
+      if (b->slot >= 64)
+         continue;
+      if (b->smooth && b->perspective)
+         perspective |= BITFIELD64_BIT(b->slot);
+      else if (b->smooth)
+         linear |= BITFIELD64_BIT(b->slot);
+   }
+   agx_assign_uvs(&p->linked_varyings, &vs->uvs, ~(linear | perspective), linear);
+
+   /* the coefficient bindings: hk_cmd_draw.c:11421-11462; provoking vertex
+    * 0 (my choice: Metal's flat interpolation takes the first vertex) */
+   p->provoking = 0;
+   if (cf->nr_bindings) {
+      const size_t size = AGX_CF_BINDING_HEADER_LENGTH + cf->nr_bindings * AGX_CF_BINDING_LENGTH;
+      void *t;
+      p->varyings_bo = bo_map(dev, size, 64, AGX_BO_LOW_VA, "metal varyings", &t);
+      if (!p->varyings_bo)
+         REFUSE("varying table allocation failed");
+      agx_link_varyings_vs_fs(t, &p->linked_varyings, vs->uvs.user_size, &p->linked_fs.cf,
+                              p->provoking, 0, &p->generate_primitive_id);
+      /* 11445-11454: G17G perspective bindings take shade model 5 */
+      struct agx_cf_binding_packed *packed =
+         (void *)((uint8_t *)t + AGX_CF_BINDING_HEADER_LENGTH);
+      for (unsigned i = 0; i < cf->nr_bindings; ++i) {
+         const struct agx_cf_binding *b = &cf->bindings[i];
+         if (b->smooth && b->perspective)
+            packed[i].opaque[0] = (packed[i].opaque[0] & ~BITFIELD_RANGE(2, 3)) | (5u << 2);
+      }
+   }
+
+   free(prolog.binary);
+   free(epilog.binary);
+   return p;
+
+fail:
+   free(prolog.binary);
+   free(epilog.binary);
+   agx_metal_render_pipeline_destroy(p);
+   return NULL;
+}
+
+void
+agx_metal_render_pipeline_draw_words(const struct agx_metal_render_pipeline *p, void *table)
+{
+   uint8_t *m = table;
+   /* the draw words hk keeps in its root (hk_cmd_draw.c:11072-11172,
+    * 11331-11400): no epilog discard nor read-only early reject
+    * (11159-11160); all samples (my choice: Metal's default); one-sample
+    * positions (11371-11399, 9233-9238); the provoking vertex (11339); the
+    * varyings' UVS indices, one byte per slot (6558-6570) */
+   const uint16_t no_epilog_discard = UINT16_MAX, api_sample_mask = 0xffff;
+   const uint32_t sample_positions = 0x88;
+   const uint16_t provoking = p->provoking;
+   memcpy(m + AGX_METAL_DRAW_NO_EPILOG_DISCARD, &no_epilog_discard, 2);
+   memcpy(m + AGX_METAL_DRAW_API_SAMPLE_MASK, &api_sample_mask, 2);
+   memcpy(m + AGX_METAL_DRAW_SAMPLE_POSITIONS, &sample_positions, 4);
+   memcpy(m + AGX_METAL_DRAW_PROVOKING, &provoking, 2);
+   for (unsigned i = 0; i < 64 && i < VARYING_SLOT_MAX; ++i)
+      m[AGX_METAL_DRAW_UVS_INDEX + i] = p->linked_varyings.slots[i];
+}
+
+void
+agx_metal_render_pipeline_destroy(struct agx_metal_render_pipeline *p)
+{
+   if (!p)
+      return;
+   struct agx_device *dev = p->ctx->dev;
+   if (p->vs_code)
+      agx_bo_unreference(dev, p->vs_code);
+   if (p->fs_code)
+      agx_bo_unreference(dev, p->fs_code);
+   if (p->linked_vs.bo)
+      agx_bo_unreference(dev, p->linked_vs.bo);
+   if (p->linked_fs.bo)
+      agx_bo_unreference(dev, p->linked_fs.bo);
+   if (p->varyings_bo)
+      agx_bo_unreference(dev, p->varyings_bo);
+   free(p);
+}
+
+/* --- passes -------------------------------------------------------------- */
+
+struct tile_program {
+   uint64_t usc;
+   uint32_t primary_storage_B, staging_storage_B;
+   uint64_t rsrc_spec;
+};
+
+struct agx_metal_pass {
+   struct agx_metal_render_context *ctx;
+   const struct agx_metal_allocator *alloc;
+   struct agx_metal_pass_desc desc;
+   struct agx_tilebuffer_layout tib;
+   struct tile_program bg, eot, partial_bg, partial_eot;
+   /* the VDM stream, built in host memory and copied out at the end */
+   struct util_dynarray vdm;
+   /* every draw's scissor and depth bias records (the ISP's arrays) */
+   struct util_dynarray scissors, depth_biases;
+   /* the render resources of the draws (hk_m5_note_render_resources) */
+   struct drm_asahi_render_program vs_resources, fs_resources;
+   unsigned draws;
+   /* an upper bound of the pass's primitives (hk's g17p_primitive_bound) */
+   uint64_t primitive_bound;
+   bool failed;
+};
+
+static uint64_t
+alloc_upload(const struct agx_metal_allocator *alloc, enum agx_metal_mem_kind kind,
+             const void *data, size_t size, unsigned align)
+{
+   void *cpu;
+   const uint64_t va = alloc->alloc(alloc->ctx, kind, size, align, &cpu);
+   if (va)
+      memcpy(cpu, data, size);
+   return va;
+}
+
+/* The end-of-tile PBE of a one-level 2D colour attachment: hk_image_view.c
+ * pack_pbe (448-755) for HK_DESC_USAGE_BG_EOT, one sample, one layer. */
+static bool
+pack_eot_pbe(const struct agx_metal_attachment *att, struct hk_native_pbe_descriptor *out)
+{
+   const unsigned generation = agx_chip_descriptor_generation(CHIP);
+   if (!hk_native_pbe_hardware_supported(generation)) /* 457 */
+      return false;
+   const struct ail_layout *layout = att->layout;
+   enum pipe_format p_format = util_format_linear(att->format); /* 483-484 */
+   p_format = agx_rt0_pbe_format(CHIP, p_format);                  /* 486-488 */
+   const struct util_format_description *desc = util_format_description(p_format);
+
+   struct AGX_PBE cfg = {AGX_PBE_header};
+   cfg.dimension = AGX_TEXTURE_DIMENSION_2D; /* 510-512: BG/EOT, one layer */
+   cfg.layout = agx_translate_layout(layout->tiling);
+   cfg.channels = ail_pixel_format[p_format].channels;
+   cfg.type = ail_pixel_format[p_format].type;
+   cfg.srgb = util_format_is_srgb(p_format);
+   for (unsigned i = 0; i < desc->nr_channels; ++i) { /* 577-586 */
+      if (desc->swizzle[i] == 0)
+         cfg.swizzle_r = i;
+      else if (desc->swizzle[i] == 1)
+         cfg.swizzle_g = i;
+      else if (desc->swizzle[i] == 2)
+         cfg.swizzle_b = i;
+      else if (desc->swizzle[i] == 3)
+         cfg.swizzle_a = i;
+   }
+   cfg.unk_mipmapped = layout->levels > 1;                          /* 589 */
+   cfg.buffer = att->base + ail_get_layer_offset_B(layout, att->layer); /* 643 */
+   cfg.width = layout->width_px;
+   cfg.height = layout->height_px;
+   cfg.level = att->level;
+   cfg.layers = 1;
+   cfg.levels = layout->levels; /* 665 */
+   if (layout->tiling == AIL_TILING_LINEAR) {
+      if (layout->levels != 1)
+         return false;
+      cfg.stride = ail_get_linear_stride_B(layout, att->level) - 4; /* 667-669 */
+   } else if (layout->tiling == AIL_TILING_INTERCHANGE) {
+      return false;
+   } else {
+      cfg.page_aligned_layers = layout->page_aligned_layers; /* 676-678 */
+   }
+   if (layout->compressed) /* 685-718: not handled here */
+      return false;
+   return hk_pack_native_pbe(generation, out, &cfg); /* 751 */
+}
+
+/* The background texture a load reads: hk_image_view.c pack_texture
+ * (220-445) for HK_DESC_USAGE_BG_EOT of a one-level 2D view. */
+static bool
+pack_background(const struct agx_metal_attachment *att, struct hk_native_texture_descriptor *out)
+{
+   const struct ail_layout *layout = att->layout;
+   const enum pipe_format format = att->format;
+   const struct util_format_description *desc = util_format_description(format);
+   struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
+   cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+   cfg.layout = agx_translate_layout(layout->tiling);
+   cfg.channels = ail_pixel_format[format].channels;
+   cfg.type = ail_pixel_format[format].type;
+   cfg.srgb = util_format_is_srgb(format);
+   cfg.swizzle_r = agx_channel_from_pipe(desc->swizzle[0]);
+   cfg.swizzle_g = agx_channel_from_pipe(desc->swizzle[1]);
+   cfg.swizzle_b = agx_channel_from_pipe(desc->swizzle[2]);
+   cfg.swizzle_a = agx_channel_from_pipe(desc->swizzle[3]);
+   cfg.address = att->base + ail_get_layer_offset_B(layout, att->layer); /* 355 */
+   cfg.width = layout->width_px;
+   cfg.height = layout->height_px;
+   cfg.first_level = att->level;
+   cfg.last_level = att->level;
+   cfg.unk_mipmapped = layout->levels > 1;
+   cfg.depth = 1;
+   if (layout->tiling == AIL_TILING_LINEAR)
+      cfg.stride = ail_get_linear_stride_B(layout, 0) - 16;
+   else if (layout->tiling == AIL_TILING_INTERCHANGE)
+      return false;
+   else
+      cfg.page_aligned_layers = layout->page_aligned_layers;
+   if (layout->compressed)
+      return false;
+   return hk_pack_native_texture(agx_chip_descriptor_generation(CHIP), out, &cfg);
+}
+
+/* A clear, load or store program of a one-target M5 render:
+ * hk_build_bg_eot_program (hk_cmd_draw.c:2683-2877) into hk_build_m5_bg_eot
+ * (2489-2678). */
+static bool
+build_tile_program(struct agx_metal_pass *pass, enum agx_bg_eot_op op,
+                   struct tile_program *out, const char **why)
+{
+   const struct agx_metal_allocator *alloc = pass->alloc;
+   const struct agx_metal_attachment *att = &pass->desc.colour;
+   const bool store = op == AGX_EOT_STORE;
+   struct agx_bg_eot_key key;
+   memset(&key, 0, sizeof(key));
+   key.tib = pass->tib;
+   key.tib.layered = false;
+   key.op[0] = op;
+   if (op == AGX_BG_CLEAR) /* 2571-2572 */
+      key.reserved_preamble = AGX3_G17P_RT0_CLEAR_PUSH_HALFS;
+
+   const bool single_sample = key.tib.nr_samples == 1 && key.tib.tile_size == 32 * 32;
+   const bool sample_stride = key.tib.sample_size_B == 8 ||
+      (single_sample && key.tib.sample_size_B == 16);
+   if (!sample_stride || !single_sample || agx_tilebuffer_offset_B(&key.tib, 0))
+      REFUSE("tilebuffer outside hk's M5 RT0 profile (2538-2560)");
+   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&pass->ctx->bg_eot, &key);
+   if (!shader || !shader->info.nr_gprs || !shader->info.agx3_staging_known ||
+       shader->info.scratch_size || shader->info.has_preamble) /* 2574-2576 */
+      REFUSE("tile shader refused");
+
+   struct agx3_ioto_uniform_range ranges[2];
+   unsigned count = 1;
+   if (store) {
+      /* 2587-2610: the PBE (32-byte aligned), the table {pbe, 0} */
+      struct hk_native_pbe_descriptor pbe;
+      if (!pack_eot_pbe(att, &pbe))
+         REFUSE("end-of-tile PBE refused");
+      const uint64_t pbe_va = alloc_upload(alloc, AGX_METAL_MEM_DATA, &pbe, sizeof(pbe), 32);
+      const uint64_t arguments[] = {pbe_va, 0};
+      const uint64_t table =
+         pbe_va ? alloc_upload(alloc, AGX_METAL_MEM_DATA, arguments, sizeof(arguments), 16) : 0;
+      if (!table)
+         REFUSE("out of memory");
+      ranges[0] = (struct agx3_ioto_uniform_range){0, 6, table};
+   } else if (op == AGX_BG_CLEAR) {
+      /* 2611-2621: the clear colour at halves 4..11 */
+      if (shader->info.push_count != AGX3_G17P_RT0_CLEAR_PUSH_HALFS || shader->info.uses_txf)
+         REFUSE("clear shader push count");
+      const uint64_t clear = alloc_upload(alloc, AGX_METAL_MEM_DATA, att->clear_colour,
+                                          sizeof(att->clear_colour), 16);
+      if (!clear)
+         REFUSE("out of memory");
+      ranges[0] = (struct agx3_ioto_uniform_range){4, 8, clear};
+   } else {
+      /* 2622-2638: the background texture and the texel-fetch sampler table */
+      if (shader->info.push_count || !shader->info.uses_txf)
+         REFUSE("load shader shape");
+      struct hk_native_texture_descriptor background;
+      if (!pack_background(att, &background))
+         REFUSE("background texture refused");
+      const uint64_t texture =
+         alloc_upload(alloc, AGX_METAL_MEM_DATA, &background, sizeof(background), 32);
+      const uint64_t pointers[] = {texture, pass->ctx->txf_sampler->va->addr};
+      const uint64_t table =
+         texture ? alloc_upload(alloc, AGX_METAL_MEM_DATA, pointers, sizeof(pointers), 8) : 0;
+      if (!table)
+         REFUSE("out of memory");
+      ranges[0] = (struct agx3_ioto_uniform_range){0, 4, table};
+      ranges[1] = (struct agx3_ioto_uniform_range){4, 4, table + 8};
+      count = 2;
+   }
+
+   size_t capacity; /* 2639-2645 */
+   if (!agx3_g17g_graphics_program_bound(CHIP, ranges, count, &capacity))
+      REFUSE("tile program bound");
+   void *map;
+   const uint64_t program_va =
+      alloc->alloc(alloc->ctx, AGX_METAL_MEM_PROGRAM, capacity, AGX_IOTO_PROGRAM_ALIGNMENT, &map);
+   if (!program_va)
+      REFUSE("out of program memory");
+   const struct agx3_g17p_graphics_program_desc desc = { /* 2646-2658 */
+      .program_va = program_va,
+      .shader_va = shader->ptr + shader->info.main_offset,
+      .shader_binary_size = shader->info.binary_size,
+      .scratch_size = shader->info.scratch_size,
+      .nr_gprs = shader->info.nr_gprs,
+      .compiler_d_valid = shader->info.agx3_staging_known,
+      .compiler_d = (uint32_t)shader->info.agx3_staging_halfs * 2,
+      .fragment = true,
+      .imageblock = {key.tib.sample_size_B, key.tib.nr_samples, key.tib.tile_size},
+      .uniform_ranges = ranges,
+      .uniform_range_count = count,
+   };
+   struct agx3_g17p_graphics_program program;
+   if (!agx3_g17g_tile_program_generate(CHIP, &desc, store, &program) ||
+       program.length > capacity)
+      REFUSE("tile program generate refused");
+   memcpy(map, program.bytes, program.length);
+   *out = (struct tile_program){ /* 2668-2674 */
+      .usc = program_va,
+      .primary_storage_B = desc.scratch_size,
+      .staging_storage_B = desc.compiler_d,
+      .rsrc_spec = store ? 0 : UINT64_C(0xffff800000000040),
+   };
+   return true;
+fail:
+   return false;
+}
+
+static bool
+emit_ppp(struct agx_metal_pass *pass, const void *bytes, size_t length, const char **why)
+{
+   const uint64_t gpu =
+      alloc_upload(pass->alloc, AGX_METAL_MEM_DATA, bytes, length, AGX_PPP_HEADER_ALIGN);
+   uint8_t record[AGX_PPP_STATE_LENGTH];
+   uint8_t *out = record;
+   if (!gpu || !hk_ppp_emit_state(CHIP, &out, gpu, length)) {
+      *why = "PPP state record";
+      return false;
+   }
+   util_dynarray_append_array(&pass->vdm, uint8_t, record, (size_t)(out - record));
+   return true;
+}
+
+struct agx_metal_pass *
+agx_metal_pass_begin(struct agx_metal_render_context *ctx,
+                     const struct agx_metal_allocator *alloc,
+                     const struct agx_metal_pass_desc *desc, const char **why)
+{
+   struct agx_metal_pass *pass = calloc(1, sizeof(*pass));
+   if (!pass) {
+      *why = "out of memory";
+      return NULL;
+   }
+   pass->ctx = ctx;
+   pass->alloc = alloc;
+   pass->desc = *desc;
+   util_dynarray_init(&pass->vdm, NULL);
+   util_dynarray_init(&pass->scissors, NULL);
+   util_dynarray_init(&pass->depth_biases, NULL);
+
+   const struct agx_metal_attachment *colour = &desc->colour;
+   if (!colour->layout)
+      REFUSE("a pass without a colour attachment is not handled yet");
+   if (colour->layout->sample_count_sa != 1)
+      REFUSE("multisampled attachments are not handled yet");
+   if (desc->depth.layout && desc->depth.format != PIPE_FORMAT_Z32_FLOAT)
+      REFUSE("depth formats other than Depth32Float are not handled yet");
+   if (!desc->width || !desc->height)
+      REFUSE("empty render area");
+
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {colour->format};
+   pass->tib = agx_build_tilebuffer_layout_resident(formats, 1, 1, false,
+                                                    AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+
+   /* the tile programs: hk_begin_rendering (hk_cmd_draw.c:4754-4779),
+    * hk_build_bg_eot_program (2737-2797): loadOp CLEAR (and DONT_CARE,
+    * 2532-2534) clears, LOAD loads; the end of tile stores (my choice:
+    * DONT_CARE stores too, which keeps the contents defined); a partial
+    * render reloads what its partial end of tile stored (2741, 2749-2752) */
+   const enum agx_bg_eot_op bg_op =
+      colour->load == AGX_METAL_LOAD ? AGX_BG_LOAD : AGX_BG_CLEAR;
+   if (!build_tile_program(pass, bg_op, &pass->bg, why) ||
+       !build_tile_program(pass, AGX_EOT_STORE, &pass->eot, why) ||
+       !build_tile_program(pass, AGX_BG_LOAD, &pass->partial_bg, why))
+      goto fail;
+   pass->partial_eot = pass->eot;
+
+   /* hk_cs_init_graphics (hk_cmd_buffer.c:4463-4541): the barrier, then the
+    * HAL300 depth/stencil and W clamp / cull 2 PPP state */
+   struct agx_vdm_barrier_core barrier;
+   if (!agx_vdm_barrier_core_pack(CHIP, &barrier))
+      REFUSE("no VDM barrier");
+   util_dynarray_append_array(&pass->vdm, uint8_t, barrier.bytes, barrier.length);
+   struct agx_ppp_hal300_depth_stencil_core depth_stencil;
+   const struct agx_ppp_hal300_depth_stencil_fields ds_fields = { /* 4504-4511 */
+      .fragment_control_raw = UINT32_C(0x000007aa),
+      .fragment_front_face_raw = UINT32_C(0xe2e00000),
+      .fragment_back_face_raw = UINT32_C(0xf0c00000),
+      .fragment_front_stencil_raw = UINT32_C(0x00023020),
+      .fragment_back_stencil_raw = UINT32_C(0x0001ffff),
+   };
+   struct agx_ppp_w_clamp_cull2_core initial;
+   const struct agx_ppp_w_clamp_cull2_fields wc_fields = {.w_clamp_raw = 0,
+                                                          .cull2_raw = UINT32_C(0x80)};
+   if (!agx_ppp_hal300_depth_stencil_core_pack(CHIP, &ds_fields, &depth_stencil) ||
+       !agx_ppp_w_clamp_cull2_core_pack(CHIP, &wc_fields, &initial) ||
+       !emit_ppp(pass, depth_stencil.bytes, depth_stencil.length, why) ||
+       !emit_ppp(pass, initial.bytes, initial.length, why))
+      REFUSE("initial PPP state");
+   return pass;
+
+fail:
+   agx_metal_pass_abort(pass);
+   return NULL;
+}
+
+void
+agx_metal_pass_abort(struct agx_metal_pass *pass)
+{
+   if (!pass)
+      return;
+   util_dynarray_fini(&pass->vdm);
+   util_dynarray_fini(&pass->scissors);
+   util_dynarray_fini(&pass->depth_biases);
+   free(pass);
+}
+
+/* hk_pack_stencil_face (hk_cmd_draw.c:7847-7875) for a disabled test */
+static uint32_t
+stencil_face_disabled(void)
+{
+   struct agx_fragment_stencil_packed packed;
+   agx_pack(&packed, FRAGMENT_STENCIL, cfg) {
+      cfg.compare = AGX_ZS_FUNC_ALWAYS;
+      cfg.write_mask = 0xFF;
+      cfg.read_mask = 0xFF;
+      cfg.depth_pass = AGX_STENCIL_OP_KEEP;
+      cfg.depth_fail = AGX_STENCIL_OP_KEEP;
+      cfg.stencil_fail = AGX_STENCIL_OP_KEEP;
+   }
+   return packed.opaque[0];
+}
+
+/* A vertex or fragment state-loader program: hk_m5_upload_graphics_program
+ * (hk_cmd_buffer.c:3619-3674), hk_g17p_graphics_program_desc_init
+ * (3424-3485), with the main part's promoted constants (2949-2957). */
+static bool
+build_graphics_program(struct agx_metal_pass *pass, const struct agx_linked_shader *linked,
+                       const struct agx_metal_shader *sh, uint64_t code_va, bool fragment,
+                       const struct agx_tilebuffer_layout *tib,
+                       struct agx3_ioto_uniform_range *ranges, size_t count, uint64_t *out,
+                       const char **why)
+{
+   const struct agx_shader_part *main = &sh->part;
+   if (main->info.has_preamble || main->info.texture_state_count ||
+       main->info.sampler_state_count || main->info.uses_sampler_heap || linked->uses_txf)
+      REFUSE("preamble or bound texture state (hk_cmd_buffer.c:2236-2247)");
+   if (main->info.rodata.size_16) {
+      const struct agx_rodata *rodata = &main->info.rodata;
+      const uint32_t loaded_halfs = ((uint32_t)rodata->size_16 + 1) & ~1u;
+      const uint64_t address = code_va + rodata->offset;
+      if ((rodata->base_uniform & 1) || loaded_halfs > 512 ||
+          rodata->base_uniform > 512 - loaded_halfs || (address & 3))
+         REFUSE("rodata range refused");
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = rodata->base_uniform, .size_halfs = loaded_halfs, .address = address};
+   }
+   const uint32_t pass_type = linked->fragment_control.opaque[0] >> 29;
+   struct agx3_g17p_graphics_program_desc desc = {
+      .shader_va = linked->bo->va->addr + linked->entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = count,
+      .shader_binary_size = linked->size,
+      .scratch_size = MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size),
+      .nr_gprs = linked->nr_gprs,
+      .compiler_d_valid = linked->g17p_compiler_d_valid,
+      .compiler_d = linked->g17p_compiler_d,
+      .fragment = fragment,
+      .writes_sample_mask = fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
+                                         pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
+      .colour_classes = linked->g17p_colour_classes,
+      .imageblock = {.sample_size_B = tib->sample_size_B,
+                     .nr_samples = tib->nr_samples,
+                     .tile_size_px = tib->tile_size},
+   };
+   if (desc.scratch_size)
+      REFUSE("graphics scratch is not handled yet");
+   size_t capacity;
+   if (!agx3_g17g_graphics_program_bound(CHIP, ranges, count, &capacity))
+      REFUSE("graphics program bound");
+   void *map;
+   desc.program_va = pass->alloc->alloc(pass->alloc->ctx, AGX_METAL_MEM_PROGRAM, capacity,
+                                        AGX_IOTO_PROGRAM_ALIGNMENT, &map);
+   if (!desc.program_va)
+      REFUSE("out of program memory");
+   struct agx3_g17p_graphics_program program;
+   if (!agx3_g17g_graphics_program_generate(CHIP, &desc, &program) || program.length > capacity)
+      REFUSE("graphics program generate refused");
+   memcpy(map, program.bytes, program.length);
+   *out = desc.program_va;
+   return true;
+fail:
+   return false;
+}
+
+/* hk_g17p_smooth_varyings_supported_uncached (hk_cmd_buffer.c:2032-2189),
+ * hardware vertex shader, no mesh */
+static bool
+smooth_varyings_supported(const struct agx_varyings_fs *cf, const struct agx_unlinked_uvs_layout *uvs,
+                          const struct agx_varyings_vs *linked_varyings, unsigned provoking)
+{
+   if (cf->nr_bindings == 0)
+      return cf->nr_cf == 0;
+   if (cf->nr_bindings > 127 || cf->nr_cf > 127 || uvs->user_size > 125)
+      return false;
+   unsigned next_cf = 0, user_bindings = 0;
+   bool has_rhw = false, has_z = false;
+   for (unsigned i = 0; i < cf->nr_bindings; ++i) {
+      const struct agx_cf_binding *b = &cf->bindings[i];
+      if (b->count == 0 || b->count > 4 || b->cf_base != next_cf)
+         return false;
+      if (!b->smooth && (b->perspective || (provoking != 0 && provoking != 2)))
+         return false;
+      if (b->slot == VARYING_SLOT_POS) {
+         if (user_bindings || b->count != 1 || b->perspective || !b->smooth)
+            return false;
+         if (b->offset == 3) {
+            if (i != 0 || has_rhw || has_z)
+               return false;
+            has_rhw = true;
+         } else if (b->offset == 2) {
+            if (has_z || !cf->reads_z)
+               return false;
+            has_z = true;
+         } else {
+            return false;
+         }
+      } else {
+         const bool cull_slot = b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
+                                b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
+         const bool clip_slot = b->slot == VARYING_SLOT_CLIP_DIST0 ||
+                                b->slot == VARYING_SLOT_CLIP_DIST1;
+         if (b->slot == VARYING_SLOT_PRIMITIVE_ID) {
+            if (linked_varyings->slots[VARYING_SLOT_PRIMITIVE_ID] || b->count != 1 ||
+                b->offset != 0 || b->smooth || b->perspective)
+               return false;
+            ++user_bindings;
+            next_cf += b->count;
+            continue;
+         }
+         if (b->slot == VARYING_SLOT_PNTC) {
+            if (b->offset != 0 || b->count > 2 || !b->smooth || (b->perspective && !has_rhw))
+               return false;
+            ++user_bindings;
+            next_cf += b->count;
+            continue;
+         }
+         const bool user_slot = (b->slot >= VARYING_SLOT_VAR0 && b->slot <= VARYING_SLOT_VAR31) ||
+                                b->slot == VARYING_SLOT_LAYER || b->slot == VARYING_SLOT_VIEWPORT ||
+                                clip_slot || cull_slot;
+         if (!user_slot || (cull_slot && (b->perspective || !b->smooth)) ||
+             (b->perspective && !has_rhw) || b->offset + b->count > uvs->components[b->slot])
+            return false;
+         ++user_bindings;
+         unsigned slot = linked_varyings->slots[b->slot];
+         if (slot && !b->smooth)
+            slot += linked_varyings->flat_copy;
+         if (slot < 4 || slot + b->offset + b->count > uvs->size)
+            return false;
+      }
+      next_cf += b->count;
+   }
+   return (user_bindings || has_rhw || has_z) && has_z == cf->reads_z && next_cf == cf->nr_cf;
+}
+
+static enum agx_primitive
+agx_primitive_of(enum agx_metal_primitive p)
+{
+   switch (p) {
+   case AGX_METAL_PRIM_POINTS: return AGX_PRIMITIVE_POINTS;
+   case AGX_METAL_PRIM_LINES: return AGX_PRIMITIVE_LINES;
+   case AGX_METAL_PRIM_LINE_STRIP: return AGX_PRIMITIVE_LINE_STRIP;
+   case AGX_METAL_PRIM_TRIANGLE_STRIP: return AGX_PRIMITIVE_TRIANGLE_STRIP;
+   default: return AGX_PRIMITIVE_TRIANGLES;
+   }
+}
+
+bool
+agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
+                    const char **why)
+{
+   const struct agx_metal_render_pipeline *p = d->pipeline;
+   const struct agx_metal_allocator *alloc = pass->alloc;
+   const struct agx_metal_shader *vs = p->vs, *fs = p->fs;
+   const struct agx_varyings_fs *cf = &p->linked_fs.cf;
+   const unsigned W = pass->desc.width, H = pass->desc.height;
+
+   if (pass->failed)
+      REFUSE("the pass already failed");
+   if (p->desc.colour_format != pass->desc.colour.format ||
+       (p->desc.depth_format != PIPE_FORMAT_NONE) != (pass->desc.depth.layout != NULL))
+      REFUSE("the pipeline's attachment formats differ from the pass's");
+   if (d->index_size && d->index_size != 2 && d->index_size != 4)
+      REFUSE("index size");
+   if (!d->instance_count)
+      return true; /* nothing to draw */
+   if ((d->index_size ? d->index_count : d->vertex_count) == 0)
+      return true;
+
+   /* the uniform ranges: hk_g17p_graphics_uniform_ranges
+    * (hk_cmd_buffer.c:2666-2973); the argument table stands where hk has
+    * its root (2922-2933) */
+   struct agx3_ioto_uniform_range vs_ranges[8], fs_ranges[8];
+   size_t vs_count = 0, fs_count = 0;
+   uint64_t heaps_va = 0;
+   if (vs->indexed || fs->indexed) {
+      const uint64_t heaps[2] = {d->texture_heap, d->sampler_heap};
+      heaps_va = alloc_upload(alloc, AGX_METAL_MEM_DATA, heaps, sizeof(heaps), 8);
+      if (!heaps_va)
+         REFUSE("out of memory");
+   }
+   if (vs->indexed) /* 2906-2920 */
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         AGX_METAL_TEXTURE_HEAP_UNIFORM, 8, heaps_va};
+   if (fs->indexed)
+      fs_ranges[fs_count++] = (struct agx3_ioto_uniform_range){
+         AGX_METAL_TEXTURE_HEAP_UNIFORM, 8, heaps_va};
+   if (p->nr_slots) {
+      /* each slot's base and clamp (hk_cmd_draw.c:11190-11240,
+       * agx_calculate_vbo_clamp), published at the vertex ABI
+       * (hk_cmd_buffer.c:2697-2725) */
+      uint64_t bases[AGX_MAX_VBUFS];
+      uint32_t clamps[AGX_MAX_VBUFS];
+      for (unsigned slot = 0; slot < p->nr_slots; ++slot) {
+         const struct agx_metal_vertex_attribute *attr =
+            &p->desc.attributes[p->slot_attribute[slot]];
+         const struct agx_metal_vertex_layout *layout = &p->desc.layouts[attr->buffer];
+         const uint64_t buffer = d->vertex_buffer[attr->buffer];
+         if (!buffer) {
+            bases[slot] = AGX_ZERO_PAGE_ADDRESS;
+            clamps[slot] = 0;
+            continue;
+         }
+         clamps[slot] = agx_calculate_vbo_clamp(buffer, attr->format,
+                                                d->vertex_buffer_size[attr->buffer],
+                                                layout->stride, attr->offset, &bases[slot]);
+      }
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_VBO_BASE(0),
+         .size_halfs = 4 * p->nr_slots,
+         .address = alloc_upload(alloc, AGX_METAL_MEM_DATA, bases, 8 * p->nr_slots, 8),
+      };
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_VBO_CLAMP(p->nr_slots, 0),
+         .size_halfs = 2 * p->nr_slots,
+         .address = alloc_upload(alloc, AGX_METAL_MEM_DATA, clamps, 4 * p->nr_slots, 4),
+      };
+   }
+   if (p->linked_vs.uses_base_param) {
+      /* 2731-2739, hk_cmd_draw.c:11291-11310: {first vertex, first instance} */
+      const uint32_t params[] = {d->index_size ? (uint32_t)d->base_vertex : d->vertex_start,
+                                 d->base_instance};
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_FIRST_VERTEX(p->nr_slots),
+         .size_halfs = 4,
+         .address = alloc_upload(alloc, AGX_METAL_MEM_DATA, params, sizeof(params), 4),
+      };
+   }
+   if (vs->part.info.uses_draw_id) {
+      const uint32_t draw_id = 0; /* Metal has no multi-draw: always 0 */
+      vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = AGX_METAL_VERTEX_UNIFORM_BASE + AGX_ABI_VUNI_DRAW_ID(p->nr_slots),
+         .size_halfs = 2,
+         .address = alloc_upload(alloc, AGX_METAL_MEM_DATA, &draw_id, sizeof(draw_id), 4),
+      };
+   }
+   const uint64_t vs_table_ptr =
+      alloc_upload(alloc, AGX_METAL_MEM_DATA, &d->vs_table, 8, 8);
+   const uint64_t fs_table_ptr =
+      alloc_upload(alloc, AGX_METAL_MEM_DATA, &d->fs_table, 8, 8);
+   vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){vs->table_uniform, 4, vs_table_ptr};
+   fs_ranges[fs_count++] = (struct agx3_ioto_uniform_range){fs->table_uniform, 4, fs_table_ptr};
+   for (unsigned i = 0; i < vs_count; ++i) {
+      if (!vs_ranges[i].address)
+         REFUSE("out of memory");
+   }
+   if (!fs_table_ptr)
+      REFUSE("out of memory");
+
+   uint64_t vertex_program, fragment_program;
+   if (!build_graphics_program(pass, &p->linked_vs, vs, p->vs_code->va->addr, false, &p->tib,
+                               vs_ranges, vs_count, &vertex_program, why) ||
+       !build_graphics_program(pass, &p->linked_fs, fs, p->fs_code->va->addr, true, &p->tib,
+                               fs_ranges, fs_count, &fragment_program, why))
+      goto fail;
+
+   /* the vertex state: hk_agx3_publish_vertex_state (hk_cmd_draw.c:10839-
+    * 10982), the active context selector (hk_cmd_buffer.c:4407-4413) */
+   if ((vertex_program & 0x3f) || vertex_program >= (UINT64_C(1) << 48))
+      REFUSE("vertex program address");
+   struct agx_vdm_state_update_draw_info info = {
+      .source_layout = AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT,
+      .draw_path = d->index_size ? AGX_VDM_STATE_UPDATE_DRAW_DIRECT_INDEXED
+                                 : AGX_VDM_STATE_UPDATE_DRAW_DIRECT_NONINDEXED,
+      .rasterization_enabled = true,
+      .raw_provoking_selector = p->provoking,
+      .template_info = p->vprogram.template_info,
+   };
+   info.template_info.pipeline = vertex_program;
+   info.template_info.raw_vs_output_flag_6 = p->generate_primitive_id;
+   info.template_info.raw_vs_output_count_1_extra = p->generate_primitive_id;
+   info.template_info.raw_active_context_selector = UINT32_MAX;
+   struct agx_vdm_state_update encoded;
+   if (!agx_vdm_state_update_draw_pack(CHIP, &info, &encoded))
+      REFUSE("vertex state update refused");
+   util_dynarray_append_array(&pass->vdm, uint8_t, encoded.bytes, encoded.length);
+
+   /* the viewport and scissor: hk_flush_vp_state (hk_cmd_draw.c:8031-8175),
+    * hk_emit_hal300_vp_state (7897-8002). Metal's viewport (origin top-left,
+    * NDC y up) is Vulkan's with y at the bottom and a negative height. */
+   const float vp_x = d->viewport[0], vp_y = d->viewport[1] + d->viewport[3];
+   const float vp_w = d->viewport[2], vp_h = -d->viewport[3];
+   const float vp_min_z = d->viewport[4], vp_max_z = d->viewport[5];
+   int minx = MIN2(vp_x, vp_x + vp_w), miny = MIN2(vp_y, vp_y + vp_h);
+   int maxx = MAX2(vp_x, vp_x + vp_w), maxy = MAX2(vp_y, vp_y + vp_h);
+   minx = CLAMP(minx, 0, (int)W); maxx = CLAMP(maxx, 0, (int)W); /* 8087-8092 */
+   miny = CLAMP(miny, 0, (int)H); maxy = CLAMP(maxy, 0, (int)H);
+   if (d->scissor[2]) { /* 8094-8102 */
+      minx = MAX2(minx, (int)d->scissor[0]);
+      miny = MAX2(miny, (int)d->scissor[1]);
+      maxx = MIN2(maxx, (int)(d->scissor[0] + d->scissor[2]));
+      maxy = MIN2(maxy, (int)(d->scissor[1] + d->scissor[3]));
+   }
+   minx = MIN2(minx, maxx); /* 8104-8110 */
+   miny = MIN2(miny, maxy);
+   const struct agx_ppp_hal300_scissor_record_fields sfields = { /* 8128-8144 */
+      .max_x = maxx, .min_x = minx, .max_y = maxy, .min_y = miny,
+      .min_z_raw = fui(MIN2(vp_min_z, vp_max_z)), .max_z_raw = fui(MAX2(vp_min_z, vp_max_z)),
+   };
+   struct agx_ppp_hal300_scissor_record srec;
+   const struct agx_ppp_hal300_depth_bias_record_fields bfields = {0};
+   struct agx_ppp_hal300_depth_bias_record brec;
+   if (!agx_ppp_hal300_scissor_record_pack(CHIP, &sfields, &srec) ||
+       !agx_ppp_hal300_depth_bias_record_pack(CHIP, &bfields, &brec))
+      REFUSE("scissor/depth bias record");
+   util_dynarray_append_array(&pass->scissors, uint8_t, srec.bytes,
+                              AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH);
+   util_dynarray_append_array(&pass->depth_biases, uint8_t, brec.bytes,
+                              AGX_PPP_HAL300_DEPTH_BIAS_RECORD_LENGTH);
+   const uint64_t scissor_base = alloc_upload(alloc, AGX_METAL_MEM_DATA, srec.bytes,
+                                              AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH, 64);
+   const uint64_t depth_bias_base = alloc_upload(alloc, AGX_METAL_MEM_DATA, brec.bytes,
+                                                 AGX_PPP_HAL300_DEPTH_BIAS_RECORD_LENGTH, 64);
+   struct agx_ppp_hal300_depth_bias_scissor_bases bases;
+   const struct agx_ppp_hal300_depth_bias_scissor_bases_fields base_fields = {
+      .depth_bias_base = depth_bias_base, .scissor_base = scissor_base};
+   if (!scissor_base || !depth_bias_base ||
+       !agx_ppp_hal300_depth_bias_scissor_bases_pack(CHIP, &base_fields, &bases))
+      REFUSE("scissor bases");
+   struct agx_ppp_viewport_payload_fields vfields = {.viewport_count = 1};
+   uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
+   agx_pack(region_clip, REGION_CLIP, cfg) { /* 7949-7955 */
+      cfg.enable = true;
+      cfg.min_x = minx / 32;
+      cfg.min_y = miny / 32;
+      cfg.max_x = DIV_ROUND_UP(MAX2(maxx, 1), 32);
+      cfg.max_y = DIV_ROUND_UP(MAX2(maxy, 1), 32);
+   }
+   memcpy(&vfields.region_clip_raw[0], region_clip, sizeof(region_clip));
+   vfields.viewports[0] = (struct agx_ppp_viewport_transform_raw){ /* 7960-7968 */
+      .translate_x = fui(vp_x + 0.5f * vp_w),
+      .scale_x = fui(vp_w * 0.5f),
+      .translate_y = fui(vp_y + 0.5f * vp_h),
+      .scale_y = fui(vp_h * 0.5f),
+      .translate_z = fui(vp_min_z),
+      .scale_z = fui(vp_max_z - vp_min_z),
+   };
+   uint8_t viewport_control[AGX_VIEWPORT_CONTROL_LENGTH];
+   agx_pack(viewport_control, VIEWPORT_CONTROL, cfg)
+      ;
+   memcpy(&vfields.viewport_control_raw, viewport_control, sizeof(viewport_control));
+   struct agx_ppp_viewport_payload_core viewport;
+   if (!agx_ppp_viewport_payload_core_pack(CHIP, &vfields, &viewport) ||
+       !emit_ppp(pass, viewport.bytes, viewport.length, why) || /* 7994-7995 */
+       !emit_ppp(pass, bases.bytes, bases.length, why))
+      goto fail;
+
+   /* the graphics core: hk_flush_ppp_state's M5 branch (hk_cmd_draw.c:
+    * 9397-9834) */
+   const struct agx_unlinked_uvs_layout *uvs = &vs->uvs;
+   const uint64_t varyings = p->varyings_bo ? p->varyings_bo->va->addr : 0;
+   const bool psiz = uvs->group_offs[UVS_LAYER_VIEWPORT] == uvs->group_offs[UVS_PSIZ] + 1;
+   const unsigned clip_words = uvs->size >= uvs->group_offs[UVS_CLIP_DIST]
+      ? uvs->size - uvs->group_offs[UVS_CLIP_DIST] : 0;
+   const unsigned components = uvs->user_size;
+   const bool layer_word =
+      uvs->group_offs[UVS_CLIP_DIST] == uvs->group_offs[UVS_LAYER_VIEWPORT] + 1;
+   const bool vertex_layout = components <= 124 && uvs->size <= 128 && /* 9419-9429 */
+      clip_words <= 8 && uvs->group_offs[UVS_POSITION] == 0 &&
+      uvs->group_offs[UVS_VARYINGS] == 4 && uvs->group_offs[UVS_PSIZ] == 4 + components &&
+      uvs->group_offs[UVS_LAYER_VIEWPORT] == 4 + components + psiz &&
+      uvs->group_offs[UVS_CLIP_DIST] == 4 + components + psiz + layer_word &&
+      uvs->size == 4 + components + psiz + layer_word + clip_words &&
+      uvs->osel.opaque[0] == ((psiz ? 0x40000 : 0) | (layer_word ? 0x180000 : 0) |
+                              ((UINT32_C(1) << clip_words) - 1));
+   const struct agx_varyings_vs *lv = &p->linked_varyings;
+   const bool smooth_ok = smooth_varyings_supported(cf, uvs, lv, p->provoking);
+   const struct agx_cf_binding *color =
+      cf->nr_bindings >= 1 && cf->nr_bindings <= 3 ? &cf->bindings[cf->nr_bindings - 1] : NULL;
+   bool color_varying = vertex_layout && components <= 8 && components && color && /* 9434-9460 */
+      color->slot != VARYING_SLOT_POS && varyings && smooth_ok &&
+      lv->counts_16.opaque[0] == 0 &&
+      lv->counts_32.opaque[0] == (components << (!color->smooth ? 8 : color->perspective ? 0 : 16));
+   unsigned coefficient_count = 0;
+   if (color_varying) {
+      for (unsigned i = 0; i < cf->nr_bindings; ++i) {
+         const struct agx_cf_binding *b = &cf->bindings[i];
+         coefficient_count += b->count;
+         if (b->slot == VARYING_SLOT_POS) {
+            color_varying &= b->count == 1 && b->smooth && !b->perspective &&
+               ((b->offset == 3 && i == 0) || (b->offset == 2 && cf->reads_z));
+         } else {
+            color_varying &= b->slot < ARRAY_SIZE(uvs->components) && b->count &&
+               b->offset + b->count <= uvs->components[b->slot] &&
+               b->smooth == color->smooth && b->perspective == color->perspective;
+         }
+      }
+      color_varying &= coefficient_count == cf->nr_cf &&
+         (!color->perspective || (cf->nr_bindings >= 2 && cf->bindings[0].slot == VARYING_SLOT_POS &&
+                                  cf->bindings[0].offset == 3));
+   }
+   bool general_varyings = vertex_layout && cf->nr_bindings && varyings && /* 9464-9484 */
+      smooth_ok && lv->counts_16.opaque[0] == 0;
+   for (unsigned i = 0; general_varyings && i < cf->nr_bindings; ++i) {
+      const struct agx_cf_binding *b = &cf->bindings[i];
+      const bool user = (b->slot >= VARYING_SLOT_VAR0 && b->slot <= VARYING_SLOT_VAR31) ||
+         b->slot == VARYING_SLOT_LAYER || b->slot == VARYING_SLOT_VIEWPORT ||
+         b->slot == VARYING_SLOT_CLIP_DIST0 || b->slot == VARYING_SLOT_CLIP_DIST1 ||
+         b->slot == VARYING_SLOT_CULL_PRIMITIVE || b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
+      general_varyings &= b->slot == VARYING_SLOT_POS || user ||
+         b->slot == VARYING_SLOT_PNTC || b->slot == VARYING_SLOT_PRIMITIVE_ID;
+   }
+   const bool no_varyings = vertex_layout && !cf->nr_bindings && !cf->nr_cf && /* 9485-9486 */
+      !cf->reads_z && !varyings;
+   const bool reads_rhw =
+      cf->nr_bindings && cf->bindings[0].slot == VARYING_SLOT_POS && cf->bindings[0].offset == 3;
+   bool system_varyings = vertex_layout && cf->nr_bindings && varyings && /* 9490-9517 */
+      lv->counts_32.opaque[0] == 0 && lv->counts_16.opaque[0] == 0;
+   if (system_varyings) {
+      unsigned position_mask = 0;
+      for (unsigned i = 0; i < cf->nr_bindings; ++i) {
+         const struct agx_cf_binding *b = &cf->bindings[i];
+         if (b->slot != VARYING_SLOT_POS || b->count != 1 || !b->smooth || b->perspective ||
+             b->cf_base != i || (b->offset != 2 && b->offset != 3) ||
+             (b->offset == 3 && i != 0) || (position_mask & (1u << b->offset))) {
+            system_varyings = false;
+            break;
+         }
+         position_mask |= 1u << b->offset;
+      }
+      system_varyings &= cf->nr_cf == cf->nr_bindings &&
+         ((position_mask & (1u << 2)) != 0) == cf->reads_z;
+   }
+   const unsigned fragment_pass = p->linked_fs.fragment_control.opaque[0] >> 29;
+   if ((!no_varyings && !system_varyings && !color_varying && !general_varyings) ||
+       fragment_pass > AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH) /* 9601-9672 */
+      REFUSE("draw outside hk's native M5 PPP profile");
+
+   struct agx_ppp_hal300_graphics_fields fields;
+   memset(&fields, 0, sizeof(fields)); /* 9688-9774 */
+   fields.flat_shading_vertex = p->provoking;
+   fields.viewport_count = 1;
+   fields.general_varyings = general_varyings;
+   fields.cf_register_count = cf->nr_cf;
+   fields.varying_counts_32 = lv->counts_32.opaque[0];
+   fields.varying_counts_16 = lv->counts_16.opaque[0];
+   fields.output_select = uvs->osel.opaque[0] | p->linked_fs.osel.opaque[0];
+   fields.uvs_words = uvs->size;
+   fields.fragment_program = fragment_program;
+   fields.varying_table = varyings;
+   fields.cf_binding_count = cf->nr_bindings;
+   fields.no_color_attachment = false;
+   fields.no_color_writes = p->linked_fs.g17p_colour_classes == 0;
+   fields.scissor_enable = true;
+   fields.depth_bias_enable = false;
+   fields.depth_clip_disable = false; /* my choice: Metal's default, clip */
+   fields.polygon_mode = d->wireframe ? AGX_POLYGON_MODE_LINE : AGX_POLYGON_MODE_FILL;
+   fields.primitive_msaa = false;
+   fields.line_width = agx_pack_line_width(1.0f);
+   fields.rasterizer_discard = false;
+   /* 9730: VkCullModeFlags, FRONT 1, BACK 2 */
+   fields.cull_mode = d->cull == AGX_METAL_CULL_FRONT ? 1 : d->cull == AGX_METAL_CULL_BACK ? 2 : 0;
+   fields.front_face_ccw = d->front_ccw;
+   fields.point_size_output = psiz;
+   fields.layer_output = layer_word;
+   fields.clip_distance_words = clip_words;
+   fields.needs_primitive_id = p->generate_primitive_id;
+   fields.object_type = d->primitive == AGX_METAL_PRIM_POINTS ? AGX_PPP_HAL300_POINTS
+                        : d->primitive == AGX_METAL_PRIM_LINES ||
+                              d->primitive == AGX_METAL_PRIM_LINE_STRIP
+                           ? AGX_PPP_HAL300_LINES
+                           : AGX_PPP_HAL300_TRIANGLES; /* 9737-9741 */
+   fields.vertex_varying_components = components;
+   fields.fragment_varying_components = color_varying ? components : 0;
+   fields.interpolation = !color_varying || color->perspective ? AGX_PPP_HAL300_SMOOTH
+                          : color->smooth ? AGX_PPP_HAL300_LINEAR
+                                          : AGX_PPP_HAL300_FLAT;
+   fields.fragment_pass = fragment_pass;
+   fields.tag_write_disable = (p->linked_fs.fragment_control.opaque[0] & BITFIELD_BIT(21)) != 0;
+   fields.disable_tri_merging = (p->linked_fs.fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0;
+   fields.fragment_writes_depth = fs->epilog.write_z;
+   /* hk takes writes_memory from the NIR (hk_shader.c:5024); not exported:
+    * my choice, false */
+   fields.fragment_depth_mode = agx_ppp_fragment_depth_mode(
+      agx_translate_depth_layout(fs->part.info.depth_layout),
+      fs->part.info.early_fragment_tests, false);
+   fields.fragment_reads_depth = cf->reads_z;
+   fields.fragment_reads_reciprocal_w = reads_rhw;
+   /* 9528-9532, 9763-9765: pipe_compare_func = AGX_ZS_FUNC (both Vulkan's
+    * order) */
+   const bool depth_active = pass->desc.depth.layout && d->depth.enable;
+   fields.depth_active = depth_active;
+   fields.depth_compare = depth_active ? d->depth.compare : 0;
+   fields.depth_write = depth_active && d->depth.write;
+   fields.stencil_active = false;
+   fields.front_stencil = stencil_face_disabled();
+   fields.back_stencil = stencil_face_disabled();
+   struct agx_ppp_hal300_graphics_core state;
+   if (!agx_ppp_hal300_graphics_core_pack(CHIP, &fields, &state))
+      REFUSE("HAL300 graphics core refused");
+   const char *dump = getenv("AGX_METAL_DUMP_VDM");
+   if (dump && *dump == '1') {
+      fprintf(stderr, "agx_metal: graphics core:");
+      for (unsigned i = 0; i + 4 <= sizeof(state.bytes); i += 4) {
+         uint32_t w;
+         memcpy(&w, state.bytes + i, 4);
+         fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", w);
+      }
+      fprintf(stderr, "\n");
+   }
+   const uint64_t upload =
+      alloc_upload(alloc, AGX_METAL_MEM_DATA, state.bytes, sizeof(state.bytes), 64);
+   if (!upload)
+      REFUSE("out of memory");
+   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) { /* 9811-9827 */
+      uint8_t record[AGX_PPP_STATE_LENGTH];
+      uint8_t *out = record;
+      if (!hk_ppp_emit_state(CHIP, &out, upload + state.offsets[i], state.lengths[i]))
+         REFUSE("graphics core PPP record");
+      util_dynarray_append_array(&pass->vdm, uint8_t, record, (size_t)(out - record));
+   }
+
+   /* the draw: hk_draw_impl (hk_cmd_draw.c:13077-13121) */
+   struct agx_draw draw = {
+      .b = agx_3d(d->index_size ? d->index_count : d->vertex_count, d->instance_count, 1),
+      .start = d->index_size ? 0 : d->vertex_start,
+      .start_instance = d->base_instance,
+   };
+   if (d->index_size) {
+      draw.indexed = true;
+      draw.index_size = d->index_size == 2 ? AGX_INDEX_SIZE_U16 : AGX_INDEX_SIZE_U32;
+      draw.index_buffer = d->index_buffer;
+      draw.index_buffer_range_B = d->index_buffer_size;
+      draw.index_bias = d->base_vertex;
+   }
+   const enum agx_chip record_chip = agx_vdm_index_list_record_chip(CHIP);
+   const enum agx_primitive topology = agx_primitive_of(d->primitive);
+   if (!agx_vdm_draw_supported(record_chip, draw, topology))
+      REFUSE("draw record refused");
+   uint32_t words[32];
+   uint32_t *end = agx_vdm_draw(words, record_chip, draw, topology, 0);
+   util_dynarray_append_array(&pass->vdm, uint8_t, words,
+                              (size_t)((uint8_t *)end - (uint8_t *)words));
+
+   /* the render resources: hk_m5_note_render_resources (1750-1854) */
+   pass->vs_resources.stage = 0;
+   pass->vs_resources.primary_bytes = MAX3(pass->vs_resources.primary_bytes,
+      p->linked_vs.scratch_size, p->linked_vs.agx3_spectpr_scratch_size);
+   pass->vs_resources.secondary_bytes = MAX2(pass->vs_resources.secondary_bytes, /* 1714-1727 */
+      (p->linked_vs.g17p_compiler_d_valid ? p->linked_vs.g17p_compiler_d : p->linked_vs.nr_gprs) * 2);
+   pass->fs_resources.stage = 1;
+   pass->fs_resources.primary_bytes = MAX3(pass->fs_resources.primary_bytes,
+      p->linked_fs.scratch_size, p->linked_fs.agx3_spectpr_scratch_size);
+   pass->draws++;
+   const uint64_t n = d->index_size ? d->index_count : d->vertex_count;
+   const uint64_t prims = d->primitive == AGX_METAL_PRIM_POINTS ? n
+                          : d->primitive == AGX_METAL_PRIM_LINES ? n / 2
+                          : d->primitive == AGX_METAL_PRIM_LINE_STRIP ? (n ? n - 1 : 0)
+                          : d->primitive == AGX_METAL_PRIM_TRIANGLE_STRIP ? (n >= 2 ? n - 2 : 0)
+                                                                          : n / 3;
+   pass->primitive_bound += prims * d->instance_count;
+   return true;
+
+fail:
+   pass->failed = true;
+   return false;
+}
+
+bool
+agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
+                   const char **why)
+{
+   struct agx_device *dev = pass->ctx->dev;
+   const struct agx_metal_allocator *alloc = pass->alloc;
+   const struct agx_tilebuffer_layout *tib = &pass->tib;
+   uint8_t *payload = NULL;
+   memset(out, 0, sizeof(*out));
+   if (pass->failed)
+      REFUSE("the pass failed");
+
+   /* hk_cmd_buffer_emit_vdm_terminate (hk_cmd_buffer.c:844-865) */
+   struct agx_vdm_stream_terminate_core terminate;
+   if (!agx_vdm_stream_terminate_core_pack(CHIP, &terminate))
+      REFUSE("no VDM terminator");
+   util_dynarray_append_array(&pass->vdm, uint8_t, terminate.bytes, terminate.length);
+   const uint64_t vdm = alloc_upload(alloc, AGX_METAL_MEM_DATA, pass->vdm.data, pass->vdm.size,
+                                     4096);
+   /* AGX_METAL_DUMP_VDM=1: print the stream (a debugging aid) */
+   const char *dump = getenv("AGX_METAL_DUMP_VDM");
+   if (dump && *dump == '1') {
+      fprintf(stderr, "agx_metal: VDM stream at %#" PRIx64 ", %u bytes:", vdm, pass->vdm.size);
+      for (unsigned i = 0; i + 4 <= pass->vdm.size; i += 4) {
+         uint32_t w;
+         memcpy(&w, (uint8_t *)pass->vdm.data + i, 4);
+         fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", w);
+      }
+      fprintf(stderr, "\n");
+   }
+   if (!vdm)
+      REFUSE("out of memory");
+
+   /* the resources: hk_cs_init_graphics' tile resources (hk_cmd_buffer.c:
+    * 4425-4448) and the draws' */
+   const struct tile_program *programs[] = {&pass->bg, &pass->partial_bg, &pass->eot,
+                                            &pass->partial_eot};
+   struct drm_asahi_render_program tile = {
+      .stage = 1,
+      .imageblock_bytes = tib->tile_size * tib->sample_size_B * tib->nr_samples,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(programs); i++) {
+      tile.primary_bytes = MAX2(tile.primary_bytes, programs[i]->primary_storage_B);
+      tile.secondary_bytes = MAX2(tile.secondary_bytes, programs[i]->staging_storage_B);
+   }
+   struct drm_asahi_render_program fs_res = pass->fs_resources;
+   fs_res.stage = 1;
+   fs_res.threadgroup_bytes = tile.threadgroup_bytes;
+   fs_res.imageblock_bytes = tile.imageblock_bytes;
+   fs_res.multisample_bytes = tile.multisample_bytes;
+
+   payload = calloc(1, 2048);
+   if (!payload)
+      REFUSE("out of memory");
+   size_t len = 0;
+   if (dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) {
+      const bool v2 = dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
+      const struct drm_asahi_render_program legacy[3] = {tile, pass->vs_resources, fs_res};
+      struct drm_asahi_render_program_v2 records_v2[3] = {
+         {.legacy = tile}, {.legacy = pass->vs_resources}, {.legacy = fs_res}};
+      const unsigned nr = pass->draws ? 3 : 1;
+      const size_t size = nr * (v2 ? sizeof(records_v2[0]) : sizeof(legacy[0]));
+      const struct drm_asahi_cmd_header rh = {
+         .cmd_type = v2 ? DRM_ASAHI_SET_RENDER_RESOURCES_V2 : DRM_ASAHI_SET_RENDER_RESOURCES,
+         .size = size,
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      memcpy(payload + len, &rh, sizeof(rh));
+      len += sizeof(rh);
+      memcpy(payload + len, v2 ? (const void *)records_v2 : (const void *)legacy, size);
+      len += size;
+   }
+
+   /* hk_cmd_buffer_end_graphics (hk_cmd_buffer.h:2584-2593): the ISP's
+    * scissor and depth bias arrays */
+   static const uint8_t zero_scissor[AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH];
+   static const uint8_t zero_bias[AGX_PPP_HAL300_DEPTH_BIAS_RECORD_LENGTH];
+   const uint64_t isp_scissor = pass->scissors.size
+      ? alloc_upload(alloc, AGX_METAL_MEM_DATA, pass->scissors.data, pass->scissors.size, 64)
+      : alloc_upload(alloc, AGX_METAL_MEM_DATA, zero_scissor, sizeof(zero_scissor), 64);
+   const uint64_t isp_zbias = pass->depth_biases.size
+      ? alloc_upload(alloc, AGX_METAL_MEM_DATA, pass->depth_biases.data, pass->depth_biases.size, 64)
+      : alloc_upload(alloc, AGX_METAL_MEM_DATA, zero_bias, sizeof(zero_bias), 64);
+   if (!isp_scissor || !isp_zbias)
+      REFUSE("out of memory");
+
+   struct drm_asahi_cmd_render cmd;
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.vdm_ctrl_stream_base = vdm; /* hk_queue.c:211-214: the full VA on M5 */
+   agx_pack(&cmd.ppp_ctrl, CR_PPP_CONTROL, cfg) { /* 216-219 */
+      cfg.enable_w_clamp = true;
+      cfg.fixed_point_format = 1;
+   }
+   cmd.width_px = pass->desc.width;
+   cmd.height_px = pass->desc.height;
+   cmd.isp_bgobjvals = 0x300; /* hk_cmd_draw.c:4781 */
+   /* the depth attachment: hk_begin_rendering (hk_cmd_draw.c:4789-4870),
+    * hk_pack_zls_control (3073-3110): the store is forced, the load follows
+    * LOAD; partial renders reload it (my choice: one word for the pass, the
+    * partial form when loading) */
+   const struct agx_metal_attachment *z = &pass->desc.depth;
+   struct agx_zls_control_packed zls_control;
+   struct agx_zls zls = {.z_store = z->layout != NULL,
+                         .z_load = z->layout && z->load == AGX_METAL_LOAD};
+   agx_pack_zls_control(&zls_control, z->layout, NULL, &zls);
+   memcpy(&cmd.zls_ctrl, &zls_control, sizeof(zls_control));
+   uint64_t depth_base = 0;
+   uint32_t depth_stride = 0, clear_depth = 0, zls_w = 0, zls_h = 0;
+   if (z->layout) {
+      depth_base = z->base + ail_get_layer_level_B(z->layout, z->layer, z->level);
+      const unsigned pages = z->layout->layer_stride_B / AIL_PAGESIZE;
+      depth_stride = pages ? ((pages - 1) << 14) | 1 : 0; /* 4816-4817, 4842-4844 */
+      clear_depth = fui(z->clear_depth);                  /* 4865-4870 */
+      zls_w = pass->desc.width;
+      zls_h = pass->desc.height;
+   }
+   cmd.depth.base = depth_base;
+   cmd.depth.stride = depth_stride;
+   cmd.isp_zls_pixels = hk_drm_m5_zls_pixels(zls_w, zls_h, depth_base, 0, 0, 0);
+   cmd.isp_bgobjdepth = hk_drm_g17p_depth_clear(clear_depth, depth_base, 0, 0, 0);
+   agx_tilebuffer_set_drm_cmd(&cmd, tib);
+   cmd.samples = MAX2(tib->nr_samples, 1);
+   cmd.layers = 1;
+   cmd.ppp_multisamplectl = 0x88;
+   cmd.sample_size_B = tib->sample_size_B;
+   const float tan_60 = 1.732051f; /* 331-333 */
+   cmd.isp_merge_upper_x = fui(tan_60 / cmd.width_px);
+   cmd.isp_merge_upper_y = fui(tan_60 / cmd.height_px);
+   cmd.bg.usc = pass->bg.usc | 4;
+   cmd.eot.usc = pass->eot.usc | 4;
+   cmd.partial_bg.usc = pass->partial_bg.usc | 4;
+   cmd.partial_eot.usc = pass->partial_eot.usc | 4;
+   hk_drm_render_resource_specs_pack(&(struct hk_drm_render_resource_specs){
+                                        .bg = pass->bg.rsrc_spec,
+                                        .eot = pass->eot.rsrc_spec,
+                                        .partial_bg = pass->partial_bg.rsrc_spec,
+                                        .partial_eot = pass->partial_eot.rsrc_spec,
+                                     },
+                                     &cmd);
+   cmd.isp_scissor_base = isp_scissor;
+   cmd.isp_dbias_base = isp_zbias;
+   cmd.isp_oclqry_base = pass->ctx->occlusion->va->addr;
+   /* hk_cmd_draw.c:5246-5283: a cleared or stored target processes empty
+    * tiles */
+   cmd.flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
+   /* hk_queue.c:282-291: a whole pass of at most four primitives */
+   if ((dev->params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) && pass->primitive_bound <= 4)
+      cmd.flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
+   if (dev->params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS)
+      cmd.flags |= DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS; /* 365-368: whole area */
+
+   struct drm_asahi_cmd_header ch = agx_cmd_header(false, 0, 0);
+   ch.size = hk_drm_render_command_size(true, false);
+   if (dump && *dump == '1') {
+      fprintf(stderr, "agx_metal: render command:");
+      for (unsigned i = 0; i + 4 <= ch.size; i += 4) {
+         uint32_t w;
+         memcpy(&w, (uint8_t *)&cmd + i, 4);
+         fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", w);
+      }
+      fprintf(stderr, "\n");
+   }
+   memcpy(payload + len, &ch, sizeof(ch));
+   len += sizeof(ch);
+   memcpy(payload + len, &cmd, ch.size);
+   len += ch.size;
+
+   out->render = true;
+   out->payload = payload;
+   out->payload_size = len;
+   agx_metal_pass_abort(pass);
+   return true;
+
+fail:
+   free(payload);
+   agx_metal_pass_abort(pass);
+   return false;
+}
+
+void
+agx_metal_command_fini(struct agx_metal_command *cmd)
+{
+   if (cmd->render)
+      free(cmd->payload);
+   memset(cmd, 0, sizeof(*cmd));
+}
+
+int
+agx_metal_submit_commands(struct agx_device *dev, uint32_t queue_id,
+                          const struct agx_metal_command *commands, unsigned count,
+                          uint32_t out_syncobj)
+{
+   struct util_dynarray payload;
+   util_dynarray_init(&payload, NULL);
+   unsigned vdm_before = 0, cdm_before = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const struct agx_metal_command *c = &commands[i];
+      if (c->render) {
+         /* the pass's resources header and command, with the serialized
+          * barriers set on the command (hk_drm_prior_core.h:25-34): wait
+          * for every earlier VDM and CDM command */
+         const size_t at = payload.size;
+         util_dynarray_append_array(&payload, uint8_t, c->payload, c->payload_size);
+         uint8_t *p = (uint8_t *)payload.data + at;
+         size_t off = 0;
+         while (off + sizeof(struct drm_asahi_cmd_header) <= c->payload_size) {
+            struct drm_asahi_cmd_header *h = (void *)(p + off);
+            if (h->cmd_type == DRM_ASAHI_CMD_RENDER) {
+               h->vdm_barrier = MIN2(vdm_before, DRM_ASAHI_BARRIER_NONE - 1);
+               h->cdm_barrier = MIN2(cdm_before, DRM_ASAHI_BARRIER_NONE - 1);
+            }
+            off += sizeof(*h) + h->size;
+         }
+         vdm_before++;
+      } else {
+         const struct drm_asahi_compute_program *res = c->compute_resources;
+         if (c->nr_compute_resources &&
+             (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
+            const struct drm_asahi_cmd_header rh = {
+               .cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES,
+               .size = c->nr_compute_resources * sizeof(*res),
+               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            };
+            util_dynarray_append(&payload, rh);
+            util_dynarray_append_array(&payload, struct drm_asahi_compute_program, res,
+                                       c->nr_compute_resources);
+         }
+         struct drm_asahi_cmd_header ch = agx_cmd_header(true, 0, 0);
+         ch.vdm_barrier = MIN2(vdm_before, DRM_ASAHI_BARRIER_NONE - 1);
+         ch.cdm_barrier = MIN2(cdm_before, DRM_ASAHI_BARRIER_NONE - 1);
+         const struct drm_asahi_cmd_compute cmd = {
+            .cdm_ctrl_stream_base = c->cdm_base,
+            .cdm_ctrl_stream_end = c->cdm_end,
+         };
+         util_dynarray_append(&payload, ch);
+         util_dynarray_append(&payload, cmd);
+         cdm_before++;
+      }
+   }
+   struct drm_asahi_sync sync = {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = out_syncobj};
+   struct drm_asahi_submit submit = {
+      .queue_id = queue_id,
+      .out_sync_count = 1,
+      .syncs = (uintptr_t)&sync,
+      .cmdbuf = (uintptr_t)payload.data,
+      .cmdbuf_size = payload.size,
+   };
+   const int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_SUBMIT, &submit) ? -errno : 0;
+   util_dynarray_fini(&payload);
+   return ret;
+}
