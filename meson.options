@@ -919,6 +919,16 @@ option(
 )
 
 option(
+  'darwin-drm',
+  type : 'boolean',
+  value : false,
+  description : 'A Darwin host with KMS/DRM (Darwin processes on FreeBSD, ' +
+                'darwin.ko passing DRM ioctls through): build for it as for ' +
+                'a KMS/DRM system (the drm DRI platform, the asahi driver, ' +
+                'EGL on Wayland/X11) instead of for macOS.'
+)
+
+option(
   'indium-include-dir',
   type : 'string',
   value : '',

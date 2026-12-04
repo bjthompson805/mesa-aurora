@@ -41,7 +41,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <xf86drm.h>
-#include <linux/dma-buf.h>
+#include "drm-uapi/dma-buf.h"
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/compiler.h"

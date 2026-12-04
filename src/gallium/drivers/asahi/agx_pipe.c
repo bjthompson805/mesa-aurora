@@ -8,7 +8,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <xf86drm.h>
-#include <linux/dma-buf.h>
+#include "drm-uapi/dma-buf.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/layout/layout.h"
 #include "asahi/genxml/agx3_cmdstream.h"

@@ -159,6 +159,11 @@ pre_args += '-DHAVE_OPENGL_ES_2=@0@'.format(with_gles2.to_int())
 with_any_opengl = with_opengl or with_gles1 or with_gles2
 
 system_has_kms_drm = ['openbsd', 'netbsd', 'freebsd', 'gnu/kfreebsd', 'dragonfly', 'linux', 'sunos', 'android', 'managarm'].contains(host_machine.system())
+# Darwin on a KMS/DRM kernel (darwin-drm): built as for one
+with_darwin_drm = host_machine.system() == 'darwin' and get_option('darwin-drm')
+if with_darwin_drm
+  system_has_kms_drm = true
+endif
 
 gallium_drivers = get_option('gallium-drivers')
 if gallium_drivers.contains('auto')
@@ -426,8 +431,12 @@ with_microsoft_clc = get_option('microsoft-clc').enabled()
 with_spirv_to_dxil = get_option('spirv-to-dxil')
 
 if host_machine.system() == 'darwin'
-  with_dri_platform = 'apple'
+  # Darwin's GL headers: GLhandleARB is an unsigned long inside Mesa
+  # (include/GL/glext.h), pointer-sized as macOS's void * one
   pre_args += '-DBUILDING_MESA'
+endif
+if host_machine.system() == 'darwin' and not with_darwin_drm
+  with_dri_platform = 'apple'
 elif ['windows', 'cygwin'].contains(host_machine.system())
   with_dri_platform = 'windows'
 elif system_has_kms_drm
