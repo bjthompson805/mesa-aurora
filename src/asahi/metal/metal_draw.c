@@ -24,6 +24,13 @@
  * thumbnail. For a fragment function returning (1, 0.5, 0.25, 1) it checks
  * every pixel away from the diagonal edge (PASS/FAIL).
  *
+ * The depth mode (vertex function tri_vs_depth, fragment tri_fs_colour)
+ * adds a 64x64 Z32_FLOAT depth attachment, GPU-tiled and uncompressed,
+ * cleared to 1.0 and stored by the ZLS unit, with the depth test LESS and
+ * depth writes on, and draws three triangles in the same pass from one
+ * vertex buffer (first vertex 0, 3, 6). It checks the colour and the depth
+ * the CPU detiles (ail_detile).
+ *
  * Every hardware value follows Honeykrisp (src/asahi/vulkan, "hk"); the
  * comments name the hk source it comes from. "my choice" marks what hk does
  * not decide for a Metal draw.
@@ -87,6 +94,8 @@
 static const float clear_colour[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 /* tri_fs_flat's colour, (1, 0.5, 0.25, 1), as UNORM8 */
 static const uint8_t flat_rgba[4] = {255, 128, 64, 255};
+/* the depth mode's clear depth (the user's), Metal's default clearDepth */
+static const float depth_clear = 1.0f;
 
 #define FAIL(...)                                                              \
    do {                                                                        \
@@ -630,6 +639,92 @@ pack_linear_2d(enum pipe_format format, uint64_t address, unsigned width,
    return hk_pack_native_texture(agx_chip_descriptor_generation(CHIP), out, &cfg);
 }
 
+/* The depth mode's vertices (the user's), first vertex 0, 3, 6: draw 1
+ * covers the whole target at z 0.5 in green, draw 2 the lower-left half at
+ * z 0.75 in red (behind draw 1: hidden), draw 3 the upper-right half at
+ * z 0.25 in blue (in front). */
+struct depth_vertex {
+   float pos[3];
+   uint8_t colour[4];
+};
+static const struct depth_vertex depth_vertices[9] = {
+   {{-1, -1, 0.5f}, {0, 255, 0, 255}},  {{3, -1, 0.5f}, {0, 255, 0, 255}},
+   {{-1, 3, 0.5f}, {0, 255, 0, 255}},   {{-1, -1, 0.75f}, {255, 0, 0, 255}},
+   {{1, -1, 0.75f}, {255, 0, 0, 255}},  {{-1, 1, 0.75f}, {255, 0, 0, 255}},
+   {{1, 1, 0.25f}, {0, 0, 255, 255}},   {{-1, 1, 0.25f}, {0, 0, 255, 255}},
+   {{1, -1, 0.25f}, {0, 0, 255, 255}},
+};
+
+/* The depth mode's check. pixel_coverage's "inside" (y > x) is the
+ * lower-left half: green at depth 0.5; "outside" (y < x) the upper-right
+ * half: blue at depth 0.25. The depth plane is read back as hk's host image
+ * copy reads a tiled, uncompressed level (hk_image.c:2455-2475,
+ * hk_copy_image_to_memory): ail_detile into a linear copy. */
+static int
+check_depth_mode(const uint8_t *pixels, uint32_t stride, void *depth_map,
+                 const struct ail_layout *z_layout, const uint8_t clear_rgba[4])
+{
+   static float depth[W * H];
+   if (!ail_is_level_twiddled_uncompressed(z_layout, 0)) {
+      fprintf(stderr, "metal_draw: the depth level is not twiddled uncompressed\n");
+      return 1;
+   }
+   ail_detile(depth_map, depth, z_layout, 0, W * sizeof(float), 0, 0, W, H);
+
+   static const uint8_t green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255};
+   static const unsigned points[][2] = {{8, 56}, {56, 8}, {4, 60}, {60, 4}, {20, 40}};
+   for (unsigned i = 0; i < ARRAY_SIZE(points); ++i) {
+      const unsigned x = points[i][0], y = points[i][1];
+      const uint8_t *p = pixels + y * stride + x * 4;
+      printf("pixel (%u,%u) = %3u %3u %3u %3u, depth %.9g (%s)\n", x, y, p[0], p[1],
+             p[2], p[3], depth[y * W + x],
+             pixel_coverage(x, y) > 0 ? "lower-left" : "upper-right");
+   }
+   printf("colour (G green, B blue, . clear, ? other)   depth (5 0.5, 2 0.25, "
+          "7 0.75, 1 1.0, ? other)\n");
+   for (unsigned y = 0; y < H; y += 4) {
+      for (unsigned x = 0; x < W; x += 4) {
+         const uint8_t *p = pixels + y * stride + x * 4;
+         putchar(!memcmp(p, green, 4) ? 'G' : !memcmp(p, blue, 4) ? 'B'
+                 : !memcmp(p, clear_rgba, 4) ? '.' : '?');
+      }
+      printf("   ");
+      for (unsigned x = 0; x < W; x += 4) {
+         const float z = depth[y * W + x];
+         putchar(z == 0.5f ? '5' : z == 0.25f ? '2' : z == 0.75f ? '7'
+                 : z == 1.0f ? '1' : '?');
+      }
+      putchar('\n');
+   }
+
+   unsigned bad_colour = 0, bad_depth = 0, checked = 0;
+   for (unsigned y = 0; y < H; ++y) {
+      for (unsigned x = 0; x < W; ++x) {
+         const int lower_left = pixel_coverage(x, y);
+         if (lower_left < 0)
+            continue;
+         checked++;
+         const uint8_t *p = pixels + y * stride + x * 4;
+         const uint8_t *want = lower_left ? green : blue;
+         bool ok = true;
+         for (unsigned c = 0; c < 4; ++c)
+            ok &= abs((int)p[c] - (int)want[c]) <= 1;
+         if (!ok && bad_colour++ < 8)
+            printf("pixel (%u,%u) = %u %u %u %u, want %u %u %u %u\n", x, y, p[0],
+                   p[1], p[2], p[3], want[0], want[1], want[2], want[3]);
+         /* constant z: an exact compare */
+         const float z = depth[y * W + x], want_z = lower_left ? 0.5f : 0.25f;
+         if (z != want_z && bad_depth++ < 8)
+            printf("depth (%u,%u) = %.9g (%#x), want %g\n", x, y, z, fui(z), want_z);
+      }
+   }
+   printf("%s: %u of %u pixels wrong (colour)\n", bad_colour ? "FAIL" : "PASS",
+          bad_colour, checked);
+   printf("%s: %u of %u pixels wrong (depth)\n", bad_depth ? "FAIL" : "PASS",
+          bad_depth, checked);
+   return bad_colour || bad_depth ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -639,6 +734,10 @@ main(int argc, char **argv)
    const bool check_colour = !strcmp(argv[3], "tri_fs_colour");
    const bool check_tex = !strcmp(argv[3], "tri_fs_tex");
    const bool check_blend = !strcmp(argv[3], "tri_fs_blend");
+   /* the depth mode: three draws, a depth attachment and a depth test */
+   const bool depth_mode = !strcmp(argv[2], "tri_vs_depth");
+   if (depth_mode && !check_colour)
+      FAIL("tri_vs_depth's check takes the fragment function tri_fs_colour");
 
    glsl_type_singleton_init_or_ref();
    void *ctx = ralloc_context(NULL);
@@ -656,13 +755,21 @@ main(int argc, char **argv)
       return 1;
    /* The test vertex descriptor (my choice): one interleaved buffer, stride
     * 12, of {float2 position [[attribute(0)]], uchar4 normalized colour
-    * [[attribute(1)]]}, the triangle tri_vs draws without one */
-   static const struct {
+    * [[attribute(1)]]}, the triangle tri_vs draws without one. The depth
+    * mode's (my choice, the user's): stride 16, {float3 position at 0,
+    * uchar4 normalized colour at 12}. */
+   struct test_attrib {
       enum pipe_format format;
       unsigned offset;
-   } test_attribs[2] = {{PIPE_FORMAT_R32G32_FLOAT, 0}, {PIPE_FORMAT_R8G8B8A8_UNORM, 8}};
-   const unsigned vb_stride = 12;
-   if (vs.attribs_read & ~BITFIELD64_MASK(ARRAY_SIZE(test_attribs)))
+   };
+   static const struct test_attrib attribs_2d[2] = {
+      {PIPE_FORMAT_R32G32_FLOAT, 0}, {PIPE_FORMAT_R8G8B8A8_UNORM, 8}};
+   static const struct test_attrib attribs_depth[2] = {
+      {PIPE_FORMAT_R32G32B32_FLOAT, 0}, {PIPE_FORMAT_R8G8B8A8_UNORM, 12}};
+   static_assert(sizeof(struct depth_vertex) == 16, "the depth mode's stride");
+   const struct test_attrib *test_attribs = depth_mode ? attribs_depth : attribs_2d;
+   const unsigned vb_stride = depth_mode ? 16 : 12;
+   if (vs.attribs_read & ~BITFIELD64_MASK(2))
       FAIL("the vertex function reads attributes beyond the test descriptor's");
 
    /* device and queue, as metal_run */
@@ -868,6 +975,26 @@ main(int argc, char **argv)
    const struct agx_draw draw = {.b = agx_3d(3, 1, 1)};
    const enum agx_primitive topology = AGX_PRIMITIVE_TRIANGLES;
    const unsigned provoking = 0;
+   /* The depth mode's draws: vkCmdDraw(3, 1, 3 i, 0) each, the first vertex
+    * in the draw's start (hk_cmd_draw.c:13610-13614), which agx_vdm_draw
+    * writes into the HAL300 Index List (libagx_dgc.h:393-401). hk's raw VS
+    * prolog fetches each attribute at the hardware vertex ID
+    * (agx_nir_lower_vbo.c:303, agx_compile.c:3878-3887: SR_VERTEX_ID) and
+    * adds no first vertex, so that ID includes the start, as Metal's
+    * vertex_id includes vertexStart. */
+   const unsigned draw_count = depth_mode ? 3 : 1;
+   struct agx_draw draws[3];
+   for (unsigned i = 0; i < draw_count; ++i)
+      draws[i] = (struct agx_draw){.b = agx_3d(3, 1, 1), .start = depth_mode ? 3 * i : 0};
+   /* hk reuploads {first vertex, first instance} and the draw index per
+    * draw and republishes the vertex state when the linked VS reads them
+    * (hk_cmd_draw.c:11291-11316, 11518-11522); a VS that reads neither
+    * takes no per-draw state but the Index List */
+   if (depth_mode && (linked_vs.uses_base_param || vs.part.info.uses_draw_id))
+      FAIL("per-draw first vertex / draw id uniforms not written (hk_cmd_draw.c:"
+           "11291-11316: a vertex program per draw)");
+   if (depth_mode && !vs.nr_vbos)
+      FAIL("tri_vs_depth reads no vertex buffer");
 
    /* The argument tables, one per stage (agx_metal.h), with the draw words
     * hk keeps in its root (hk_cmd_draw.c:11072-11172, 11331-11400) */
@@ -1014,7 +1141,10 @@ main(int argc, char **argv)
          {{-1, 1}, {0, 0, 255, 255}},
       };
       static_assert(sizeof(vertices[0]) == 12, "the test stride");
-      const uint64_t vb = arena_upload(&data, vertices, sizeof(vertices), 16);
+      /* the depth mode: the three draws' nine vertices in one buffer */
+      const void *vb_data = depth_mode ? (const void *)depth_vertices : (const void *)vertices;
+      const size_t vb_size = depth_mode ? sizeof(depth_vertices) : sizeof(vertices);
+      const uint64_t vb = arena_upload(&data, vb_data, vb_size, 16);
       uint64_t bases[AGX_MAX_VBUFS] = {0};
       uint32_t clamps[AGX_MAX_VBUFS] = {0};
       for (unsigned slot = 0; slot < vs.nr_vbos; ++slot) {
@@ -1024,7 +1154,7 @@ main(int argc, char **argv)
       u_foreach_bit64(a, vs.attribs_read) {
          const unsigned slot = util_bitcount64(vs.attribs_read & BITFIELD64_MASK(a));
          clamps[slot] = agx_calculate_vbo_clamp(vb, test_attribs[a].format,
-                                                sizeof(vertices), vb_stride,
+                                                vb_size, vb_stride,
                                                 test_attribs[a].offset, &bases[slot]);
       }
       vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
@@ -1097,6 +1227,45 @@ main(int argc, char **argv)
    struct hk_native_pbe_descriptor pbe;
    if (!pack_eot_pbe(&layout, rt_format, rt->va->addr, &pbe))
       FAIL("EOT PBE refused (hk_image_view.c:933-935: eot_pbe_valid)");
+
+   /* The depth mode's attachment: a VK_FORMAT_D32_SFLOAT image as hk lays it
+    * out (hk_image.c:1620-1647): the M5 layout policy (1624-1625), GPU
+    * tiling for VK_IMAGE_TILING_OPTIMAL (1366-1375; hk renders depth only
+    * tiled, hk_cmd_draw.c:4846 "must tile"), Z32_FLOAT unchanged by
+    * hk_padded_image_format (hk_image.h:221-240), renderable, writeable
+    * when uncompressed. Uncompressed (my choice): the layout hk gives a
+    * depth image with HOST_TRANSFER usage (hk_image.c:461-474; zink's depth
+    * images, hk_g17p_compression.h:218-223), which the CPU reads back with
+    * ail_detile (hk_image.c:2455-2475). */
+   struct ail_layout z_layout = {
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(CHIP)),
+      .tiling = AIL_TILING_GPU,
+      .compressed = false,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .width_px = W,
+      .height_px = H,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .writeable_image = true,
+      .renderable = true,
+   };
+   void *z_map = NULL;
+   struct agx_bo *z_bo = NULL;
+   if (depth_mode) {
+      ail_make_miptree(&z_layout);
+      /* hk_image_plane_add_req: 128-byte plane alignment
+       * (hk_image_layout_core.h:12); my choice: 4096 as the target */
+      z_bo = bo_new(&dev, z_layout.size_B, 4096, 0, "metal_draw depth", &z_map);
+      if (!z_bo)
+         FAIL("depth allocation failed");
+      memset(z_map, 0x5a, z_layout.size_B); /* not a depth the test expects */
+      printf("depth: %zu bytes at %#" PRIx64 ", layer stride %u, tile %ux%u, "
+             "level 0 stride %u el\n", (size_t)z_layout.size_B, z_bo->va->addr,
+             (unsigned)z_layout.layer_stride_B, z_layout.tilesize_el[0].width_el,
+             z_layout.tilesize_el[0].height_el, z_layout.stride_el[0]);
+   }
 
    /* the tile programs: hk_begin_rendering (hk_cmd_draw.c:4754-4779) */
    struct agx_bg_eot_cache cache;
@@ -1342,8 +1511,8 @@ main(int argc, char **argv)
              general_varyings, system_varyings, no_varyings,
              linked_varyings.counts_32.opaque[0], linked_varyings.counts_16.opaque[0],
              varyings);
-      /* 9601-9672 (one target, no depth/stencil, one sample, bounded
-       * viewport) */
+      /* 9601-9672 (one target, one sample, bounded viewport; the depth
+       * mode's D32_SFLOAT passes depth_format, 9524-9526) */
       if ((!no_varyings && !system_varyings && !color_varying && !general_varyings) ||
           fragment_pass > AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH)
          FAIL("draw outside hk's native M5 colour/depth PPP profile");
@@ -1399,9 +1568,13 @@ main(int argc, char **argv)
          fs.part.info.early_fragment_tests, false);
       fields.fragment_reads_depth = cf->reads_z;
       fields.fragment_reads_reciprocal_w = reads_rhw;
-      fields.depth_active = false;
-      fields.depth_compare = 0;
-      fields.depth_write = false;
+      /* 9528-9532, 9763-9765: the test is active with a depth attachment
+       * and the test enabled; hk passes the VkCompareOp as is
+       * (VK_COMPARE_OP_LESS = 1 = AGX_ZS_FUNC_LESS). The depth mode
+       * (the user's): Metal's MTLCompareFunctionLess, depthWriteEnabled. */
+      fields.depth_active = depth_mode;
+      fields.depth_compare = depth_mode ? AGX_ZS_FUNC_LESS : 0;
+      fields.depth_write = depth_mode;
       fields.stencil_active = false;
       fields.front_stencil = stencil_face_disabled();
       fields.back_stencil = stencil_face_disabled();
@@ -1422,11 +1595,18 @@ main(int argc, char **argv)
       }
    }
 
-   /* the draw: hk_draw_impl (hk_cmd_draw.c:13077-13121) */
+   /* the draws: hk_draw_impl (hk_cmd_draw.c:13077-13121). For the depth
+    * mode's draws 2 and 3 nothing hk flushes is dirty: no shader, root,
+    * draw parameter or dynamic state changes (11518-11526: no vertex state
+    * update; 11764-11776: no viewport); the graphics core is the latched
+    * one (9774-9777: hk_flush_ppp_state returns); the render resources
+    * repeat (1843-1847). Each takes only its Index List. */
    const enum agx_chip record_chip = agx_vdm_index_list_record_chip(CHIP);
-   if (!agx_vdm_draw_supported(record_chip, draw, topology))
-      FAIL("draw refused");
-   out = (uint8_t *)agx_vdm_draw((uint32_t *)out, record_chip, draw, topology, 0);
+   for (unsigned i = 0; i < draw_count; ++i) {
+      if (!agx_vdm_draw_supported(record_chip, draws[i], topology))
+         FAIL("draw %u refused", i);
+      out = (uint8_t *)agx_vdm_draw((uint32_t *)out, record_chip, draws[i], topology, 0);
+   }
    /* hk_cmd_buffer_emit_vdm_terminate (hk_cmd_buffer.c:844-865) */
    struct agx_vdm_stream_terminate_core terminate;
    if (!agx_vdm_stream_terminate_core_pack(CHIP, &terminate))
@@ -1524,15 +1704,47 @@ main(int argc, char **argv)
    cmd.width_px = W; /* 227-241: the render area */
    cmd.height_px = H;
    cmd.isp_bgobjvals = 0x300; /* hk_cmd_draw.c:4781 */
-   /* 246-247, hk_cmd_draw.c:3073-3123: no depth/stencil */
+   /* 246-247, hk_cmd_draw.c:3073-3110: no depth/stencil, or the depth
+    * mode's: loadOp CLEAR, storeOp STORE. hk_pack_zls_control forces the
+    * store (3083-3089) and loads for LOAD, partial renders or an incomplete
+    * render area (3091-3092: none here); EndRendering puts the precise
+    * word of a single-stream pass, hk_pack_zls_control_final with
+    * later_stream false (5348-5357, 3486-3509), which is the same word:
+    * store, no load. compress/tiling/format from the layout
+    * (agx_helpers.h:118-145). No stencil (s_layout NULL). */
    struct agx_zls_control_packed zls_control;
-   struct agx_zls zls = {0};
-   agx_pack_zls_control(&zls_control, NULL, NULL, &zls);
+   struct agx_zls zls = {.z_store = depth_mode, .z_load = false};
+   agx_pack_zls_control(&zls_control, depth_mode ? &z_layout : NULL, NULL, &zls);
    memcpy(&cmd.zls_ctrl, &zls_control, sizeof(zls_control));
+   /* hk_begin_rendering (hk_cmd_draw.c:4789-4870): the depth base at layer
+    * 0, level 0 (4807-4809); the layer stride in pages,
+    * ((pages - 1) << 14) | 1 (4816-4817), or 0 for a sub-page single layer
+    * (4842-4844); uncompressed: no metadata (4848). The clear depth, Z32:
+    * fui (4865-4870). hk_merge_render_iview: the ZLS size is the depth
+    * view's (3065-3068). */
+   uint64_t depth_base = 0;
+   uint32_t depth_stride = 0, isp_bgobjdepth = 0, zls_width = 0, zls_height = 0;
+   if (depth_mode) {
+      depth_base = z_bo->va->addr + ail_get_layer_level_B(&z_layout, 0, 0);
+      const unsigned stride_pages = z_layout.layer_stride_B / AIL_PAGESIZE;
+      depth_stride = stride_pages ? ((stride_pages - 1) << 14) | 1 : 0;
+      isp_bgobjdepth = fui(depth_clear);
+      zls_width = W;
+      zls_height = H;
+   }
+   cmd.depth.base = depth_base; /* hk_queue.c:269-272 */
+   cmd.depth.stride = depth_stride;
+   cmd.depth.comp_base = 0;
+   cmd.depth.comp_stride = 0;
    /* 250-261, hk_drm_render_core.c:49-70 */
-   cmd.isp_zls_pixels = hk_drm_m5_zls_pixels(0, 0, 0, 0, 0, 0);
-   cmd.isp_bgobjdepth = hk_drm_g17p_depth_clear(0, 0, 0, 0, 0);
-   /* 286-291: the whole pass, one primitive */
+   cmd.isp_zls_pixels = hk_drm_m5_zls_pixels(zls_width, zls_height, depth_base, 0, 0, 0);
+   cmd.isp_bgobjdepth = hk_drm_g17p_depth_clear(isp_bgobjdepth, depth_base, 0, 0, 0);
+   if (depth_mode)
+      printf("ZLS control %#" PRIx64 ", depth stride %#x, zls pixels %#x, "
+             "clear depth %#x\n", (uint64_t)cmd.zls_ctrl, cmd.depth.stride,
+             cmd.isp_zls_pixels, cmd.isp_bgobjdepth);
+   /* 286-291: the whole pass, at most four primitives (one, or the depth
+    * mode's three) */
    if (dev.params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
       cmd.flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
    agx_tilebuffer_set_drm_cmd(&cmd, &tib); /* 309 */
@@ -1597,6 +1809,8 @@ main(int argc, char **argv)
    uint8_t clear_rgba[4];
    for (unsigned c = 0; c < 4; ++c)
       clear_rgba[c] = (uint8_t)lroundf(clear_colour[c] * 255.0f);
+   if (depth_mode)
+      return check_depth_mode(pixels, stride, z_map, &z_layout, clear_rgba);
    static const unsigned points[][2] = {{8, 56}, {56, 8}, {4, 60}, {60, 4}, {20, 40}};
    for (unsigned i = 0; i < ARRAY_SIZE(points); ++i) {
       const uint8_t *p = pixels + points[i][1] * stride + points[i][0] * 4;
