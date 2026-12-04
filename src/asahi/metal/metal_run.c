@@ -4,18 +4,21 @@
  *
  * metal_run: one Metal kernel on the M5's GPU, the first end-to-end check of
  * the Metal path on agxdrm. It compiles FUNCTION of a .metallib with
- * agx_metal_compile, binds two buffers in the argument table (index 0: N
- * uints 0..N-1, index 1: N uints for the result) and launches N threads in
- * threadgroups of 64 the way Honeykrisp launches an M5 kernel
- * (hk_cmd_dispatch.c): the uniforms through the state-loader program's
- * uniform ranges, one direct CDM launch, the stream terminator, one
- * compute command to agxdrm. It prints the first results and checks them
- * against EXPECT if given: out[i] = i * MUL + ADD.
+ * agx_metal_compile, binds three buffers in the argument table (index 0: N
+ * uints 0..N-1, index 1: N uints for the result, index 2: the uints
+ * {5, 11}) and launches N threads in threadgroups of 64 the way Honeykrisp
+ * launches an M5 kernel (hk_cmd_dispatch.c): the uniforms through the
+ * state-loader program's uniform ranges, the kernel's constant program if
+ * it has one, one direct CDM launch, the stream terminator, one compute
+ * command to agxdrm. It prints the first results and checks them if CHECK
+ * is given:
  *
- * The kernel is compiled without a constant program (no_cprog): its
- * uniforms then come from ranges alone, as for hk's precompiled helpers.
+ *   MUL,ADD   out[i] = i * MUL + ADD
+ *   rev64     each group of 64 reversed: out[i] = (i & ~63) + 63 - (i & 63)
  *
- * usage: metal_run FILE.metallib FUNCTION N [MUL ADD]
+ * METAL_RUN_NO_CPROG=1 compiles the kernel without a constant program.
+ *
+ * usage: metal_run FILE.metallib FUNCTION N [CHECK]
  */
 
 #include <errno.h>
@@ -80,12 +83,14 @@ bo_new(struct agx_device *dev, size_t size, unsigned align, enum agx_bo_flags fl
 int
 main(int argc, char **argv)
 {
-   if (argc != 4 && argc != 6)
-      FAIL("usage: metal_run FILE.metallib FUNCTION N [MUL ADD]");
+   if (argc != 4 && argc != 5)
+      FAIL("usage: metal_run FILE.metallib FUNCTION N [MUL,ADD | rev64]");
    const unsigned n = strtoul(argv[3], NULL, 0);
-   const bool check = argc == 6;
-   const uint32_t mul = check ? strtoul(argv[4], NULL, 0) : 0;
-   const uint32_t add = check ? strtoul(argv[5], NULL, 0) : 0;
+   const bool check = argc == 5;
+   const bool rev64 = check && !strcmp(argv[4], "rev64");
+   uint32_t mul = 0, add = 0;
+   if (check && !rev64 && sscanf(argv[4], "%u,%u", &mul, &add) != 2)
+      FAIL("CHECK is MUL,ADD or rev64");
    if (!n || n % LOCAL)
       FAIL("N must be a nonzero multiple of %u", LOCAL);
 
@@ -106,7 +111,8 @@ main(int argc, char **argv)
    }
    if (!fn)
       FAIL("%s: no function %s", argv[1], argv[2]);
-   const struct agx_metal_compile_options opts = { .no_cprog = true };
+   const char *nc = getenv("METAL_RUN_NO_CPROG");
+   const struct agx_metal_compile_options opts = { .no_cprog = nc && *nc == '1' };
    struct agx_metal_shader sh;
    if (agx_metal_compile(ctx, fn->bitcode, fn->bitcode_size, &opts, &sh, &err) !=
        AGX_METAL_OK)
@@ -115,9 +121,10 @@ main(int argc, char **argv)
       FAIL("%s is not a kernel", argv[2]);
    const struct agx_shader_info *info = &sh.part.info;
    printf("compiled: %u bytes, %u GPRs, scratch %u, rodata %u halves at %u, "
-          "local %u\n",
+          "local %u, constant program %u bytes\n",
           info->main_size, info->nr_gprs, info->scratch_size, info->rodata.size_16,
-          info->rodata.base_uniform, info->local_size);
+          info->rodata.base_uniform, info->local_size,
+          info->has_preamble ? info->preamble_size : 0);
 
    /* device and queue */
    struct agx_device dev = { 0 };
@@ -146,9 +153,13 @@ main(int argc, char **argv)
    struct agx_bo *uni_bo = bo_new(&dev, 64, 64, 0, "metal_run uniforms", &uni_map);
    struct agx_bo *in_bo = bo_new(&dev, n * 4, 64, 0, "metal_run in", &in_map);
    struct agx_bo *out_bo = bo_new(&dev, n * 4, 64, 0, "metal_run out", &out_map);
+   void *k_map;
+   struct agx_bo *k_bo = bo_new(&dev, 64, 64, 0, "metal_run constants", &k_map);
    if (!shader_bo || !program_bo || !cdm_bo || !table_bo || !uni_bo || !in_bo ||
-       !out_bo)
+       !out_bo || !k_bo)
       FAIL("buffer allocation failed");
+   ((uint32_t *)k_map)[0] = 5;
+   ((uint32_t *)k_map)[1] = 11;
    memcpy(shader_map, sh.part.binary, info->binary_size);
    const uint64_t shader_va = shader_bo->va->addr + info->main_offset;
 
@@ -163,6 +174,8 @@ main(int argc, char **argv)
    b0[1] = n * 4;
    b0[2] = out_bo->va->addr;
    b0[3] = n * 4;
+   b0[4] = k_bo->va->addr;
+   b0[5] = 8;
 
    /* uniforms: no texture or sampler heap (halves 0..7), the table's
     * address at the kernel's table uniform */
@@ -189,20 +202,35 @@ main(int argc, char **argv)
       FAIL("program bound");
    const uint32_t tg_bytes =
       info->local_size ? MAX2(256u, ALIGN_POT(info->local_size, 64u)) : 0;
-   const struct agx3_g17p_graphics_program_desc desc = {
+   struct agx3_g17p_graphics_program_desc desc = {
       .program_va = program_bo->va->addr,
       .shader_va = shader_va,
       .uniform_ranges = ranges,
       .uniform_range_count = nr_ranges,
       .shader_binary_size = info->main_size,
-      .nr_gprs = info->nr_gprs,
+      .nr_gprs = MAX2(info->nr_gprs, info->nr_preamble_gprs),
       .scratch_size = MAX2(info->scratch_size, info->agx3_spectpr_scratch_size),
       .compiler_d_valid = info->agx3_staging_known,
-      .compiler_d = (uint32_t)info->agx3_staging_halfs * 2,
+      .compiler_d = MAX2((uint32_t)info->agx3_staging_halfs * 2,
+                         (uint32_t)info->agx3_preamble_staging_halfs * 2),
       .threadgroup_memory_size_B = tg_bytes,
    };
    if (desc.scratch_size)
       FAIL("kernels with scratch are not handled yet");
+   /* the constant program, run by the state loader before the launch, as
+    * hk_cmd_dispatch.c's M5 path */
+   if (info->has_preamble) {
+      desc.constant_program = (struct agx_ioto_constant_program){
+         .code = (const uint8_t *)sh.part.binary + info->preamble_offset,
+         .code_size = info->preamble_size,
+         .code_va = shader_bo->va->addr + info->preamble_offset,
+         .force_external = true,
+         .absolute_branch = true,
+         .request_prelude = info->agx3_preamble_uniform_inputs,
+      };
+      if (info->agx3_preamble_tps_inputs)
+         desc.cprog_inputs = &info->agx3_preamble_inputs;
+   }
    struct agx3_g17p_graphics_program program;
    if (!agx3_g17g_compute_program_generate(CHIP, &desc, &program))
       FAIL("program generate");
@@ -215,8 +243,17 @@ main(int argc, char **argv)
    struct agx3_compute_program launch;
    if (!agx3_cdm_direct_template_sources_compute(info->uses_resource_info_query,
                                                  false, false,
-                                                 &launch_desc.launch_sources) ||
-       !agx3_m5_native_compute_program_bind(CHIP, &launch_desc, &launch))
+                                                 &launch_desc.launch_sources))
+      FAIL("launch sources");
+   /* the constant program's inputs and spills share the launch's
+    * thread-invariant spill frame (hk_cmd_dispatch.c) */
+   if (info->has_preamble) {
+      const unsigned frame = ALIGN_POT(MAX2((unsigned)info->agx3_preamble_inputs.storage_bytes,
+                                            info->preamble_scratch_size), 16);
+      launch_desc.launch_sources.ti_spill_bytes =
+         MAX2(launch_desc.launch_sources.ti_spill_bytes, frame);
+   }
+   if (!agx3_m5_native_compute_program_bind(CHIP, &launch_desc, &launch))
       FAIL("launch bind");
    struct agx3_compute_dispatch_sink sink = { .data = cdm_map, .capacity = 4096 };
    const struct agx3_compute_direct_grid grid = {
@@ -283,11 +320,10 @@ main(int argc, char **argv)
    /* results */
    const uint32_t *out = out_map;
    unsigned bad = 0;
-   for (unsigned i = 0; i < n; i++) {
-      if (check && out[i] != i * mul + add) {
-         if (bad++ < 8)
-            printf("out[%u] = %#x, expected %#x\n", i, out[i], i * mul + add);
-      }
+   for (unsigned i = 0; check && i < n; i++) {
+      const uint32_t want = rev64 ? (i & ~63u) + 63 - (i & 63) : i * mul + add;
+      if (out[i] != want && bad++ < 8)
+         printf("out[%u] = %#x, expected %#x\n", i, out[i], want);
    }
    printf("out[0..7] =");
    for (unsigned i = 0; i < 8 && i < n; i++)
