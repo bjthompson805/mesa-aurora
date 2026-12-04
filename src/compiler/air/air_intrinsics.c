@@ -2932,6 +2932,88 @@ interpolate_op(struct air_ctx *c, const struct air_inst *in, const struct air_na
    return true;
 }
 
+/* -- indirect command buffers (our port) ---------------------------------- */
+
+/* render_command(cb, i).draw_primitives / .draw_indexed_primitives: command i
+ * of the command buffer, stored at the address its argument-buffer member
+ * holds (nir_air.h AIR_ICB_*). Apple's metal_command_buffer header:
+ *
+ *   air.draw_primitives_render_command(cb, i, type, vertex_start,
+ *      vertex_count, instance_count, base_instance)
+ *   air.draw_indexed_primitives_render_command.p{1,2}i{16,32}(cb, i, type,
+ *      index_count, index_buffer, instance_count, base_vertex, base_instance)
+ */
+static bool
+render_command_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   const bool indexed = !strcmp(n->part[0], "draw_indexed_primitives_render_command");
+   const unsigned nargs = indexed ? 8 : 7;
+   if (in->num_operands != nargs + 1)
+      return air_error(c, "intrinsic: air.%s with %u operands", n->part[0],
+                       in->num_operands - 1);
+   unsigned kind = AIR_ICB_DRAW;
+   if (indexed) {
+      const char *t = n->num >= 2 ? n->part[1] : "";
+      kind = !strcmp(t, "p1i16") || !strcmp(t, "p2i16") ? AIR_ICB_DRAW_INDEXED_U16
+           : !strcmp(t, "p1i32") || !strcmp(t, "p2i32") ? AIR_ICB_DRAW_INDEXED_U32 : 0;
+      if (!kind)
+         return air_error(c, "intrinsic: air.%s.%s: indices that are not ushort or uint",
+                          n->part[0], t);
+   }
+
+   struct air_val *cb = air_get(c, in->operands[1]);
+   if (!cb)
+      return false;
+   if (cb->kind != AIR_VAL_SSA || cb->def->bit_size != 64 || cb->def->num_components != 1)
+      return air_error(c, "intrinsic: air.%s on a command buffer that was not read out of "
+                          "an argument buffer", n->part[0]);
+   nir_def *args[8];
+   for (unsigned i = 1; i < nargs; i++) {
+      if (indexed && i == 4)
+         continue; /* the index buffer, below */
+      args[i] = air_get_ssa(c, in->operands[1 + i]);
+      if (!args[i])
+         return false;
+      args[i] = nir_u2u32(&c->b, args[i]);
+   }
+   nir_def *index_buffer = NULL;
+   if (indexed) {
+      struct air_val *pv = air_get(c, in->operands[5]);
+      if (!pv)
+         return false;
+      if (pv->kind != AIR_VAL_PTR ||
+          (pv->ptr.class != AIR_PTR_SSBO && pv->ptr.class != AIR_PTR_UBO))
+         return air_error(c, "intrinsic: air.%s with an index buffer that is not a buffer "
+                             "argument", n->part[0]);
+      index_buffer = nir_load_buffer_address_air(&c->b, nir_imm_int(&c->b, pv->ptr.binding),
+                                                 pv->ptr.offset ? pv->ptr.offset
+                                                                : nir_imm_int(&c->b, 0));
+   }
+
+   nir_builder *b = &c->b;
+   nir_def *rec = nir_iadd(b, cb->def,
+                           nir_imul_imm(b, nir_u2u64(b, args[1]), AIR_ICB_COMMAND_SIZE));
+#define ICB_STORE(v, off)                                                       \
+   nir_store_global(b, v, nir_iadd_imm(b, rec, off), .align_mul = 4)
+   ICB_STORE(nir_imm_int(b, kind), AIR_ICB_KIND_OFFSET);
+   ICB_STORE(args[2], AIR_ICB_PRIMITIVE_OFFSET);
+   if (indexed) {
+      ICB_STORE(args[3], AIR_ICB_COUNT_OFFSET);
+      ICB_STORE(args[5], AIR_ICB_INSTANCE_COUNT_OFFSET);
+      ICB_STORE(args[6], AIR_ICB_FIRST_OFFSET);
+      ICB_STORE(args[7], AIR_ICB_BASE_INSTANCE_OFFSET);
+      nir_store_global(b, index_buffer, nir_iadd_imm(b, rec, AIR_ICB_INDEX_BUFFER_OFFSET),
+                       .align_mul = 8);
+   } else {
+      ICB_STORE(args[4], AIR_ICB_COUNT_OFFSET);
+      ICB_STORE(args[5], AIR_ICB_INSTANCE_COUNT_OFFSET);
+      ICB_STORE(args[3], AIR_ICB_FIRST_OFFSET);
+      ICB_STORE(args[6], AIR_ICB_BASE_INSTANCE_OFFSET);
+   }
+#undef ICB_STORE
+   return true;
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -2955,6 +3037,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, true);
    if (!strcmp(n.part[0], "atomic"))
       return atomic_op(c, in, &n);
+   if (!strcmp(n.part[0], "draw_primitives_render_command") ||
+       !strcmp(n.part[0], "draw_indexed_primitives_render_command"))
+      return render_command_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
    if (!strncmp(n.part[0], "interpolate_", 12))

@@ -248,6 +248,19 @@ struct agx_metal_pass *agx_metal_pass_begin(struct agx_metal_render_context *ctx
                                             const char **why);
 bool agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *draw,
                          const char **why);
+/* Executes commands FIRST .. FIRST + COUNT - 1 of an indirect command buffer
+ * whose commands start at COMMANDS (a GPU address; compiler/air/nir_air.h
+ * AIR_ICB_*, written by a kernel before the pass runs) with DRAW's state, as
+ * Metal's inheritPipelineState and inheritBuffers: DRAW's counts are unused
+ * and its primitive names the primitive class the commands must be of (a
+ * command of another class is skipped and reported in the pass command's
+ * icb_status). RANGE: 0, or the GPU address of an
+ * MTLIndirectCommandBufferExecutionRange that limits the commands when the
+ * pass runs (executeCommandsInBuffer:indirectBuffer:). Each command's slot is
+ * filled on the GPU by a pre-pass (agx_metal_pass_end). */
+bool agx_metal_pass_execute(struct agx_metal_pass *pass, const struct agx_metal_draw *draw,
+                            uint64_t commands, uint32_t first, uint32_t count, uint64_t range,
+                            const char **why);
 /* Ends the pass: its render command (header and payload, ready for
  * agx_metal_submit_commands). The pass is freed. */
 struct agx_metal_command;
@@ -265,6 +278,16 @@ struct agx_metal_command {
     * malloc'd; agx_metal_command_fini frees it) */
    uint8_t *payload;
    size_t payload_size;
+   /* render: a compute stream submitted just before the pass (the slots of
+    * the indirect command buffers it executes), 0 when none, its dispatch
+    * profiles (malloc'd), and the status word its kernels set (CPU mapping,
+    * valid until the pass's work is done; read it after): bit 0, a command
+    * of another primitive class than the pass's state was skipped; bit 1, a
+    * draw the hardware's Index List refuses */
+   uint64_t pre_cdm_base, pre_cdm_end;
+   struct agx_metal_compute_resources *pre_resources;
+   unsigned nr_pre_resources;
+   volatile uint32_t *icb_status;
    /* compute: the stream and its dispatch profiles (agx_metal_dispatch.h) */
    uint64_t cdm_base, cdm_end;
    const struct agx_metal_compute_resources *compute_resources;

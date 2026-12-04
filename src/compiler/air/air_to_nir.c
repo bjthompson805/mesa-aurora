@@ -2465,6 +2465,33 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
          continue;
       }
 
+      /* An INDIRECT COMMAND BUFFER in the set (our port): Metal's
+       * `command_buffer`, which a kernel only hands to render_command. It has
+       * no binding of its own here: its eight bytes are the address the
+       * runtime encodes (nir_air.h AIR_ICB_*), a number of the set read as
+       * an `air.indirect_constant` one is (argbuf_load). Checked against the
+       * module's struct type as the others are: eight bytes at its offset. */
+      if (md_key(desc, "air.command_buffer") >= 0) {
+         int dli = md_key(desc, "air.location_index");
+         uint64_t did = 0;
+         const struct air_type *dt = st ? argbuf_struct_member(c, st, off) : NULL;
+         if (dli < 0 || !md_int(desc, dli + 1, &did) || msize != 8 ||
+             (st && (!dt || air_type_alloc_size(c->m, dt) != 8)))
+            return air_error(c, "interface: the command buffer %s of the argument buffer %s "
+                                "has no air.location_index, or is not eight bytes at byte %u",
+                             mname, ab->name ? ab->name : "unnamed", (unsigned)off);
+         ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
+         ab->members[ab->num_members] = (struct air_argbuf_member) {
+            .offset = off, .kind = AIR_RESOURCE_CONSTANT_BUFFER, .metal_id = (unsigned)did,
+            .index = ~0u, .addrspace = 2, .read = true, .write = false,
+            .name = mname, .type_name = mtype, .node = desc,
+            .data = true, .size = 8, .command_buffer = true,
+         };
+         ab->num_members++;
+         ab->has_data = true;
+         continue;
+      }
+
       bool is_buffer = md_key(desc, "air.buffer") >= 0;
       bool is_texture = md_key(desc, "air.texture") >= 0;
       bool is_sampler = md_key(desc, "air.sampler") >= 0;
@@ -2633,10 +2660,13 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
 
    c->argbufs = reralloc(c->mem_ctx, c->argbufs, struct air_argbuf, c->num_argbufs + 1);
    struct air_argbuf *ab = &c->argbufs[c->num_argbufs];
-   uint64_t set_as = 2;
+   uint64_t set_as = 2, type_size = 0, type_align = 0;
    md_key_int(node, "air.address_space", &set_as);
+   md_key_int(node, "air.arg_type_size", &type_size);
+   md_key_int(node, "air.arg_type_align_size", &type_align);
    *ab = (struct air_argbuf) {
       .metal_index = (unsigned)set_index, .size = (unsigned)size, .param = param,
+      .type_size = (unsigned)type_size, .type_align = (unsigned)type_align,
       .name = name, .type_name = tn, .device = set_as == 1,
    };
    ab->node = node;
@@ -2798,6 +2828,32 @@ allocate_argbuf_indices(struct air_ctx *c)
          if (!ab->members[k].data && !argbuf_bind_member(c, ab, &ab->members[k]))
             return;
    }
+
+   /* and each set's layout, for the runtime's encoder (our port) */
+   c->info->argbuf_layouts = rzalloc_array(c->mem_ctx, struct air_argbuf_layout, c->num_argbufs);
+   c->info->num_argbuf_layouts = c->num_argbufs;
+   for (unsigned s = 0; s < c->num_argbufs; s++) {
+      const struct air_argbuf *ab = &c->argbufs[s];
+      struct air_argbuf_layout *l = &c->info->argbuf_layouts[s];
+      l->metal_index = ab->metal_index;
+      l->encoded_length = ab->type_size;
+      l->alignment = ab->type_align;
+      l->num_members = ab->num_members;
+      l->members = rzalloc_array(c->mem_ctx, struct air_argbuf_layout_member, ab->num_members);
+      for (unsigned k = 0; k < ab->num_members; k++) {
+         const struct air_argbuf_member *m = &ab->members[k];
+         l->members[k] = (struct air_argbuf_layout_member) {
+            .id = m->metal_id, .offset = (unsigned)m->offset,
+            .size = m->data ? m->size : 8,
+            .kind = m->command_buffer ? AIR_ARGBUF_MEMBER_COMMAND_BUFFER
+                  : m->data ? AIR_ARGBUF_MEMBER_CONSTANT
+                  : m->kind == AIR_RESOURCE_SAMPLER ? AIR_ARGBUF_MEMBER_SAMPLER
+                  : m->kind == AIR_RESOURCE_TEXTURE || m->kind == AIR_RESOURCE_IMAGE
+                     ? AIR_ARGBUF_MEMBER_TEXTURE
+                     : AIR_ARGBUF_MEMBER_BUFFER,
+         };
+      }
+   }
 }
 
 /* A load through an argument-buffer pointer RESOLVES instead of loading: the
@@ -2843,6 +2899,23 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
          nir_def *v = air_load_ptr(c, up, type, 0);
          return v ? air_val_ssa(c, v) : NULL;
       }
+   }
+
+   /* A command buffer's pointer (our port): the eight bytes the runtime
+    * encoded, the address of its first command, as a 64-bit number that only
+    * render_command takes (air_intrinsics.c render_command_op) */
+   for (unsigned i = 0; type->kind == AIR_TYPE_POINTER && i < ab->num_members; i++) {
+      const struct air_argbuf_member *dm = &ab->members[i];
+      if (!dm->command_buffer || dm->offset != off)
+         continue;
+      static const struct air_type u64 = { .kind = AIR_TYPE_INT, .bits = 64 };
+      if (!argbuf_bind_data(c, ab))
+         return NULL;
+      struct air_ptr up = { .class = ab->device ? AIR_PTR_SSBO : AIR_PTR_UBO,
+                            .binding = ab->data_index,
+                            .offset = nir_imm_int(&c->b, (int)off), .pointee = &u64 };
+      nir_def *v = air_load_ptr(c, up, &u64, 8);
+      return v ? air_val_ssa(c, v) : NULL;
    }
 
    struct air_argbuf_member *m = NULL;
@@ -8517,6 +8590,17 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
          info->resources[i].name = ralloc_strdup(mem_ctx, info->resources[i].name);
          info->resources[i].type_name =
             ralloc_strdup(mem_ctx, info->resources[i].type_name);
+      }
+   }
+   /* the argument buffers' layouts (our port) */
+   if (info->num_argbuf_layouts) {
+      info->argbuf_layouts = ralloc_memdup(mem_ctx, info->argbuf_layouts,
+                                           info->num_argbuf_layouts * sizeof(*info->argbuf_layouts));
+      for (unsigned i = 0; i < info->num_argbuf_layouts; i++) {
+         struct air_argbuf_layout *l = &info->argbuf_layouts[i];
+         l->members = l->num_members
+            ? ralloc_memdup(mem_ctx, l->members, l->num_members * sizeof(*l->members))
+            : NULL;
       }
    }
    if (info->num_varyings) {

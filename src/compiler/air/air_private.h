@@ -152,11 +152,20 @@ struct air_argbuf_member {
     * its own -- a load of it reads the set, bound whole (air_argbuf.data_index). */
    bool data;
    unsigned size;
+   /* An `air.command_buffer` member (our port): a number of the set, the
+    * eight-byte address the runtime encodes for an indirect command buffer
+    * (nir_air.h AIR_ICB_*), read as a 64-bit number where the shader loads
+    * the command_buffer's pointer. `data` is set too. */
+   bool command_buffer;
 };
 
 struct air_argbuf {
    unsigned metal_index;   /* the SET's own Metal [[buffer(n)]] */
    unsigned size;          /* air.buffer_size: the struct's natural layout */
+   /* air.arg_type_size and air.arg_type_align_size of the set (our port):
+    * what an encoder of it answers for encodedLength and alignment; 0 when
+    * not given */
+   unsigned type_size, type_align;
    unsigned param;         /* the entry point's parameter the set arrives as */
    const char *name, *type_name;
    unsigned num_members;

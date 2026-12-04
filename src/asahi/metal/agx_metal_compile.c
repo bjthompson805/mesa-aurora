@@ -87,7 +87,17 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
    NIR_PASS(_, nir, agx_nir_lower_g17p_texture_early,
             agx_chip_sampler_generation(CHIP) == AGX_SAMPLER_GENERATION_GEN4,
             true /* M5 keeps the LOD bias in the sampler */);
-   if (!agx_metal_lower_bindings(nir, &err)) {
+   /* argument buffers: their numbers and command buffers are read through
+    * the set, bound whole at its own index; a texture, sampler or buffer
+    * inside one needs table slots of its own, not written yet */
+   for (unsigned i = 0; i < info.num_resources; i++) {
+      if (info.resources[i].argbuf_set != ~0u && !info.resources[i].argbuf_whole) {
+         *why = "a texture, sampler or buffer in an argument buffer: not bound yet";
+         ralloc_free(ctx);
+         return AGX_METAL_SKIP;
+      }
+   }
+   if (!agx_metal_lower_bindings(nir, &info, &err)) {
       ralloc_free(ctx);
       return fail(memctx, why, "bindings", err);
    }

@@ -483,6 +483,13 @@ intrinsic("deref_buffer_array_length", src_comp=[-1], dest_comp=1,
 intrinsic("deref_buffer_address", src_comp=[-1], dest_comp=0,
           indices=[ACCESS], flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# The 64-bit address of byte src[1] of the buffer at binding src[0] (load_ssbo
+# and load_ubo's operands), for the AIR front end: a device pointer a Metal
+# shader hands to the driver as a number (an indirect command buffer's index
+# buffer, render_command::draw_indexed_primitives)
+intrinsic("load_buffer_address_air", src_comp=[-1, 1], dest_comp=1, bit_sizes=[64],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Gets the 32-bit byte offset of a buffer deref in its binding, as its
 # address holds it (zero in address formats that hold no such offset)
 intrinsic("deref_buffer_offset", src_comp=[-1], dest_comp=1,

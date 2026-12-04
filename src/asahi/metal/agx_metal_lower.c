@@ -26,12 +26,14 @@
 #include "agx_metal.h"
 
 #include "asahi/lib/agx_abi.h"
+#include "compiler/air/nir_air.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 
 #define TABLE_SET 0
 
 struct lower_ctx {
+   const struct air_shader_info *info;
    const char *error;
 };
 
@@ -121,6 +123,27 @@ lower_tex(nir_builder *b, nir_tex_instr *tex)
    return true;
 }
 
+/* The Metal [[buffer(n)]] the front end's buffer binding SRC is read
+ * through: its own for a direct argument; the set's own for an argument
+ * buffer's numbers, which the front end binds whole at an index of its own
+ * (air_resource.argbuf_whole). agx_metal_compile refuses members bound
+ * separately. */
+static void
+remap_buffer(nir_builder *b, nir_intrinsic_instr *intr, unsigned src, struct lower_ctx *ctx)
+{
+   if (!ctx->info || !nir_src_is_const(intr->src[src]))
+      return;
+   const unsigned binding = nir_src_as_uint(intr->src[src]);
+   for (unsigned i = 0; i < ctx->info->num_resources; i++) {
+      const struct air_resource *r = &ctx->info->resources[i];
+      if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) &&
+          r->index == binding && r->argbuf_whole) {
+         nir_src_rewrite(&intr->src[src], nir_imm_int(b, r->argbuf_set));
+         return;
+      }
+   }
+}
+
 static bool
 lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, struct lower_ctx *ctx)
 {
@@ -128,6 +151,27 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, struct lower_ctx *ctx
    nir_def *rep = NULL;
 
    switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_load_buffer_address_air:
+      remap_buffer(b, intr, 0, ctx);
+      break;
+   case nir_intrinsic_store_ssbo:
+      remap_buffer(b, intr, 1, ctx);
+      break;
+   default:
+      break;
+   }
+
+   switch (intr->intrinsic) {
+   /* a buffer pointer as a number (an indirect command buffer's index
+    * buffer) */
+   case nir_intrinsic_load_buffer_address_air:
+      rep = buffer_address(b, intr->src[0].ssa, intr->src[1].ssa);
+      break;
    case nir_intrinsic_load_ubo: {
       nir_def *addr = buffer_address(b, intr->src[0].ssa, intr->src[1].ssa);
       rep = nir_load_global_constant(b, intr->def.num_components, intr->def.bit_size,
@@ -237,9 +281,10 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
 }
 
 bool
-agx_metal_lower_bindings(nir_shader *nir, const char **error)
+agx_metal_lower_bindings(nir_shader *nir, const struct air_shader_info *info,
+                         const char **error)
 {
-   struct lower_ctx ctx = { 0 };
+   struct lower_ctx ctx = { .info = info };
 
    nir_shader_instructions_pass(nir, lower_instr, nir_metadata_control_flow, &ctx);
    if (ctx.error) {

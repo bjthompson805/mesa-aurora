@@ -402,6 +402,12 @@ target_supports_program(const char *target, const nir_function *func)
            * into the mesh dispatch record and the draw's execute word. */
           (!strcmp(target, "g17g") &&
            !strcmp(func->name, "libagx_m5_task_dispatch")) ||
+          /* Metal indirect command buffers on M5 (src/asahi/metal): per
+           * slot, global loads of a command, a global atomic OR of a status
+           * word and the global stores of an Index List and a Stream Link
+           * into a reserved VDM slot, as libagx_draw_robust_index. */
+          (!strcmp(target, "g17g") &&
+           !strcmp(func->name, "libagx_metal_icb_patch")) ||
           /* G17P software task draws: one invocation of constant loads, a
            * heap allocation and global stores into the task record. */
           (!strcmp(target, "g17p") &&

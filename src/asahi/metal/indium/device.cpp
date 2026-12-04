@@ -397,6 +397,106 @@ std::shared_ptr<Indium::Fence> Device::newFence() {
    return nullptr;
 }
 
+/* -- indirect command buffers and argument encoders ------------------------ */
+
+/* Draws encoded by a kernel, inheriting the encoder's pipeline state and
+ * buffers (what WoW's ICB kernel encodes); commands with state of their own,
+ * dispatches, patches and CPU encoding (indirectRenderCommandAtIndex:) are
+ * not handled yet. */
+std::shared_ptr<Indium::IndirectCommandBuffer>
+Device::newIndirectCommandBuffer(const Indium::IndirectCommandBufferDescriptor &descriptor,
+                                 size_t maxCommandCount, Indium::ResourceOptions options) {
+   const uint64_t draws = uint64_t(Indium::IndirectCommandType::Draw) |
+                          uint64_t(Indium::IndirectCommandType::DrawIndexed);
+   if ((uint64_t(descriptor.commandTypes) & ~draws) != 0 ||
+       !descriptor.inheritPipelineState || !descriptor.inheritBuffers) {
+      log("newIndirectCommandBuffer: command types %#llx, inherit pipeline state %d, inherit "
+          "buffers %d: only draws inheriting both are handled",
+          (unsigned long long)descriptor.commandTypes, descriptor.inheritPipelineState,
+          descriptor.inheritBuffers);
+      return nullptr;
+   }
+   const size_t stride = agx_metal_icb_command_size();
+   if (!maxCommandCount || maxCommandCount > maxBufferLength() / stride) {
+      log("newIndirectCommandBuffer: %zu commands", maxCommandCount);
+      return nullptr;
+   }
+   (void)options; /* the commands are written by the GPU and read by the CPU-built pass */
+   auto self = shared_from_this();
+   auto memory = std::make_unique<GpuMemory>(self, maxCommandCount * stride, 64, 0,
+                                             "Metal indirect command buffer");
+   if (!memory->valid()) {
+      log("newIndirectCommandBuffer: out of memory");
+      return nullptr;
+   }
+   std::memset(memory->map(), 0, maxCommandCount * stride);
+   return std::make_shared<IndirectCommandBuffer>(self, std::move(memory), maxCommandCount);
+}
+
+IndirectCommandBuffer::IndirectCommandBuffer(std::shared_ptr<Device> device,
+                                             std::unique_ptr<GpuMemory> memory, size_t count)
+   : _device(std::move(device)), _memory(std::move(memory)), _count(count) {
+   _device->allocated(_memory->size());
+}
+
+IndirectCommandBuffer::~IndirectCommandBuffer() { _device->released(_memory->size()); }
+std::shared_ptr<Indium::Device> IndirectCommandBuffer::device() { return _device; }
+size_t IndirectCommandBuffer::allocatedSize() { return _memory->size(); }
+size_t IndirectCommandBuffer::size() const { return _count; }
+
+void IndirectCommandBuffer::reset(Indium::Range<size_t> range) {
+   if (range.start > _count || range.length > _count - range.start) {
+      log("IndirectCommandBuffer::reset: range %zu+%zu of %zu commands", range.start, range.length,
+          _count);
+      return;
+   }
+   const size_t stride = agx_metal_icb_command_size();
+   std::memset(static_cast<uint8_t *>(_memory->map()) + range.start * stride, 0,
+               range.length * stride);
+}
+
+ArgumentEncoder::ArgumentEncoder(std::shared_ptr<Device> device, struct agx_metal_argument_layout *layout)
+   : _device(std::move(device)), _layout(layout) {}
+
+ArgumentEncoder::~ArgumentEncoder() { free(_layout); }
+std::shared_ptr<Indium::Device> ArgumentEncoder::device() { return _device; }
+size_t ArgumentEncoder::encodedLength() const { return _layout->encoded_length; }
+size_t ArgumentEncoder::alignment() const { return _layout->alignment; }
+
+void ArgumentEncoder::setArgumentBuffer(const std::shared_ptr<Indium::Buffer> &buffer, size_t offset) {
+   _buffer = std::dynamic_pointer_cast<Buffer>(buffer);
+   _offset = offset;
+   if (buffer && !_buffer)
+      log("ArgumentEncoder::setArgumentBuffer: not a buffer of this device");
+}
+
+void ArgumentEncoder::setIndirectCommandBuffer(const std::shared_ptr<Indium::IndirectCommandBuffer> &icb,
+                                               size_t index) {
+   const struct agx_metal_argument *member = nullptr;
+   for (unsigned i = 0; i < _layout->nr_members; i++) {
+      if (_layout->members[i].id == index)
+         member = &_layout->members[i];
+   }
+   auto commands = std::dynamic_pointer_cast<IndirectCommandBuffer>(icb);
+   const char *why = !member ? "no member with that [[id]]"
+                     : member->kind != AGX_METAL_ARGUMENT_COMMAND_BUFFER ? "the member is not a command_buffer"
+                     : !_buffer ? "no argument buffer set"
+                     : icb && !commands ? "not an indirect command buffer of this device"
+                     : _offset > _buffer->length() || _buffer->length() - _offset < member->offset + 8
+                        ? "the argument buffer is too short"
+                        : nullptr;
+   if (why) {
+      log("ArgumentEncoder::setIndirectCommandBuffer([[id(%zu)]]): %s (member kind %d, offset %u, "
+          "of %u members)",
+          index, why, member ? int(member->kind) : -1, member ? member->offset : 0,
+          _layout->nr_members);
+      return;
+   }
+   /* the first command's address (nir_air.h AIR_ICB_*), 0 for none */
+   const uint64_t va = commands ? commands->va() : 0;
+   std::memcpy(static_cast<uint8_t *>(_buffer->mapping()) + _offset + member->offset, &va, 8);
+}
+
 std::vector<Indium::CounterSet> Device::counterSets() const {
    /* none: no GPU timestamps yet */
    return {};
@@ -629,6 +729,25 @@ const std::vector<Indium::ArgumentInfo> &Function::argumentInfo() const {
 const std::vector<Indium::FunctionConstantInfo> &Function::functionConstants() const {
    INDIUM_AGX_NOT_IMPLEMENTED("Function::functionConstants (reflection)");
    return _constants;
+}
+
+std::shared_ptr<Indium::ArgumentEncoder> Function::newArgumentEncoder(size_t bufferIndex) {
+   const void *bitcode;
+   size_t size;
+   _library->bitcode(_index, &bitcode, &size);
+   char *why = nullptr;
+   struct agx_metal_argument_layout *layout =
+      agx_metal_argument_layout(bitcode, size, unsigned(bufferIndex), &why);
+   if (!layout) {
+      log("newArgumentEncoder(%zu) of %s: %s", bufferIndex, name().c_str(), why ? why : "?");
+      free(why);
+      return nullptr;
+   }
+   return std::make_shared<ArgumentEncoder>(_device, layout);
+}
+
+void Library::bitcode(unsigned index, const void **bitcode, size_t *size) const {
+   agx_metal_library_bitcode(_parsed, index, bitcode, size);
 }
 
 /* -- compute pipelines ---------------------------------------------------- */

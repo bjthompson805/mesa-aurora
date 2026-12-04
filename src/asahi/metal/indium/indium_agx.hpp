@@ -183,6 +183,7 @@ namespace IndiumAgx {
       std::shared_ptr<Indium::SharedEvent> newSharedEvent() override;
       std::shared_ptr<Indium::SharedEvent> newSharedEvent(const std::shared_ptr<Indium::SharedEventHandle> &handle) override;
       std::shared_ptr<Indium::Fence> newFence() override;
+      std::shared_ptr<Indium::IndirectCommandBuffer> newIndirectCommandBuffer(const Indium::IndirectCommandBufferDescriptor &descriptor, size_t maxCommandCount, Indium::ResourceOptions options) override;
       std::vector<Indium::CounterSet> counterSets() const override;
       bool supportsCounterSampling(Indium::CounterSamplingPoint point) const override;
       std::shared_ptr<Indium::CounterSampleBuffer> newCounterSampleBuffer(const Indium::CounterSampleBufferDescriptor &descriptor, Indium::CounterSampleBufferFailure *failure) override;
@@ -326,6 +327,50 @@ namespace IndiumAgx {
       Indium::HazardTrackingMode _hazardTrackingMode;
    };
 
+   /* Commands a kernel encodes (render_command): agx_metal_icb_command_size()
+    * bytes each, zero when empty, in CPU-mapped memory; executed by a render
+    * pass (agx_metal_pass_execute). Only draws, inheriting the encoder's
+    * pipeline state and buffers. */
+   class IndirectCommandBuffer : public Indium::IndirectCommandBuffer {
+   public:
+      IndirectCommandBuffer(std::shared_ptr<Device> device, std::unique_ptr<GpuMemory> memory,
+                            size_t count);
+      ~IndirectCommandBuffer() override;
+
+      std::shared_ptr<Indium::Device> device() override;
+      size_t allocatedSize() override;
+      size_t size() const override;
+      void reset(Indium::Range<size_t> range) override;
+
+      /* the first command's GPU address */
+      uint64_t va() const { return _memory->va(); }
+
+   private:
+      std::shared_ptr<Device> _device;
+      std::unique_ptr<GpuMemory> _memory;
+      size_t _count;
+   };
+
+   /* an argument buffer's encoder, laid out from a function's metadata
+    * (agx_metal_argument_layout) */
+   class ArgumentEncoder : public Indium::ArgumentEncoder {
+   public:
+      ArgumentEncoder(std::shared_ptr<Device> device, struct agx_metal_argument_layout *layout);
+      ~ArgumentEncoder() override;
+
+      std::shared_ptr<Indium::Device> device() override;
+      size_t encodedLength() const override;
+      size_t alignment() const override;
+      void setArgumentBuffer(const std::shared_ptr<Indium::Buffer> &buffer, size_t offset) override;
+      void setIndirectCommandBuffer(const std::shared_ptr<Indium::IndirectCommandBuffer> &indirectCommandBuffer, size_t index) override;
+
+   private:
+      std::shared_ptr<Device> _device;
+      struct agx_metal_argument_layout *_layout;
+      std::shared_ptr<Buffer> _buffer;
+      size_t _offset = 0;
+   };
+
    /* a compiled function, shared by the pipelines made of it */
    struct CompiledShader {
       struct agx_metal_shader *shader = nullptr;
@@ -344,6 +389,7 @@ namespace IndiumAgx {
       Indium::FunctionType functionType() const override;
       const std::vector<Indium::ArgumentInfo> &argumentInfo() const override;
       const std::vector<Indium::FunctionConstantInfo> &functionConstants() const override;
+      std::shared_ptr<Indium::ArgumentEncoder> newArgumentEncoder(size_t bufferIndex) override;
 
       const std::shared_ptr<CompiledShader> &compiled() const { return _compiled; }
       const std::string &compileError() const { return _error; }
@@ -381,6 +427,8 @@ namespace IndiumAgx {
          std::string error;
       };
       Compiled compile(unsigned index, unsigned samples = 1);
+      /* function INDEX's AIR module, in the library's bytes */
+      void bitcode(unsigned index, const void **bitcode, size_t *size) const;
 
    private:
       std::shared_ptr<Device> _device;
@@ -628,11 +676,16 @@ namespace IndiumAgx {
 
       std::shared_ptr<Indium::Device> device() override;
       const struct agx_metal_render_pipeline *agx() const { return _pipeline; }
+      /* the descriptor's inputPrimitiveTopology: the class of the primitives
+       * an indirect command buffer's draws give it */
+      void setInputPrimitiveTopology(Indium::PrimitiveTopologyClass c) { _topology = c; }
+      Indium::PrimitiveTopologyClass inputPrimitiveTopology() const { return _topology; }
 
    private:
       std::shared_ptr<Device> _device;
       std::shared_ptr<CompiledShader> _vs, _fs;
       struct agx_metal_render_pipeline *_pipeline;
+      Indium::PrimitiveTopologyClass _topology = Indium::PrimitiveTopologyClass::Unspecified;
    };
 
    class DepthStencilState : public Indium::DepthStencilState {
@@ -689,6 +742,8 @@ namespace IndiumAgx {
       void drawIndexedPrimitives(Indium::PrimitiveType primitiveType, size_t indexCount, Indium::IndexType indexType, const std::shared_ptr<Indium::Buffer> &indexBuffer, size_t indexBufferOffset) override;
       void drawPrimitives(Indium::PrimitiveType primitiveType, const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t indirectBufferOffset) override;
       void drawIndexedPrimitives(Indium::PrimitiveType primitiveType, Indium::IndexType indexType, const std::shared_ptr<Indium::Buffer> &indexBuffer, size_t indexBufferOffset, const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t indirectBufferOffset) override;
+      void executeCommandsInBuffer(const std::shared_ptr<Indium::IndirectCommandBuffer> &indirectCommandBuffer, Indium::Range<size_t> range) override;
+      void executeCommandsInBuffer(const std::shared_ptr<Indium::IndirectCommandBuffer> &indirectCommandBuffer, const std::shared_ptr<Indium::Buffer> &indirectRangeBuffer, size_t indirectRangeBufferOffset) override;
       void setVertexBytes(const void *bytes, size_t length, size_t index) override;
       void setVertexBuffer(const std::shared_ptr<Indium::Buffer> &buffer, size_t offset, size_t index) override;
       void setVertexBuffers(const std::vector<std::shared_ptr<Indium::Buffer>> &buffers, const std::vector<size_t> &offsets, Indium::Range<size_t> range) override;
@@ -738,7 +793,13 @@ namespace IndiumAgx {
       void bindBytes(Stage &stage, const void *bytes, size_t length, size_t index);
       void bindTexture(Stage &stage, const std::shared_ptr<Indium::Texture> &texture, size_t index);
       void bindSampler(Stage &stage, const std::shared_ptr<Indium::SamplerState> &state, size_t index);
-      void draw(struct agx_metal_draw &d, const char *method);
+      /* one draw, or with COMMANDS (an indirect command buffer's first
+       * command) its commands FIRST.. FIRST + COUNT - 1, limited by the GPU's
+       * RANGE when nonzero (agx_metal_pass_execute) */
+      void draw(struct agx_metal_draw &d, const char *method, uint64_t commands = 0,
+                uint32_t first = 0, uint32_t count = 0, uint64_t range = 0);
+      void executeCommands(const std::shared_ptr<Indium::IndirectCommandBuffer> &icb, uint32_t first,
+                           uint32_t count, uint64_t range, const char *method);
       uint64_t indirectArguments(const std::shared_ptr<Indium::Buffer> &indirectBuffer, size_t offset,
                                  size_t size, const char *method);
 

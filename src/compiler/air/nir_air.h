@@ -262,6 +262,64 @@ struct air_resource {
    bool argbuf_whole;
 };
 
+/* AN INDIRECT COMMAND BUFFER as a shader writes it (our port; Apple's format is
+ * not public): Metal's `command_buffer`, a member of an argument buffer, is the
+ * eight bytes the runtime encodes there (MTLArgumentEncoder
+ * setIndirectCommandBuffer:atIndex:) -- the GPU address of the buffer's first
+ * command -- and render_command(cb, i).draw_primitives /
+ * draw_indexed_primitives store command i, AIR_ICB_COMMAND_SIZE bytes at that
+ * address plus i times the size, as below. The runtime reads the commands when
+ * it executes the buffer, and resetting a command zeroes it (EMPTY).
+ */
+enum air_icb_command_kind {
+   AIR_ICB_EMPTY = 0,
+   AIR_ICB_DRAW = 1,               /* draw_primitives */
+   AIR_ICB_DRAW_INDEXED_U16 = 2,   /* draw_indexed_primitives, ushort indices */
+   AIR_ICB_DRAW_INDEXED_U32 = 3,   /* ... uint indices */
+};
+
+#define AIR_ICB_COMMAND_SIZE           32
+#define AIR_ICB_KIND_OFFSET            0  /* u32 air_icb_command_kind */
+#define AIR_ICB_PRIMITIVE_OFFSET       4  /* u32 primitive_type, MTLPrimitiveType's values */
+#define AIR_ICB_COUNT_OFFSET           8  /* u32 vertex_count or index_count */
+#define AIR_ICB_INSTANCE_COUNT_OFFSET  12 /* u32 */
+/* u32 vertex_start, or base_vertex (indexed), then base_instance: adjacent, the
+ * pair a vertex shader's [[base_vertex]] and [[base_instance]] read */
+#define AIR_ICB_FIRST_OFFSET           16
+#define AIR_ICB_BASE_INSTANCE_OFFSET   20
+#define AIR_ICB_INDEX_BUFFER_OFFSET    24 /* u64: the address of the first index */
+
+/* AN ARGUMENT BUFFER'S LAYOUT (our port), what a runtime's MTLArgumentEncoder
+ * made from a function (-newArgumentEncoderWithBufferIndex:) writes: the set
+ * at Metal's [[buffer(n)]], its encodedLength and alignment (the set's
+ * air.arg_type_size and air.arg_type_align_size, 0 when the module gives
+ * none) and where each member's [[id(n)]] goes, all from the metadata alone.
+ * Given with air_to_nir_options.interface_only. A descriptor member's eight
+ * bytes are the runtime's own (nothing reads them through this frontend but
+ * a command buffer's, nir_air.h AIR_ICB_*); a constant member's are its
+ * number. */
+enum air_argbuf_member_kind {
+   AIR_ARGBUF_MEMBER_BUFFER,
+   AIR_ARGBUF_MEMBER_TEXTURE,
+   AIR_ARGBUF_MEMBER_SAMPLER,
+   AIR_ARGBUF_MEMBER_CONSTANT,
+   AIR_ARGBUF_MEMBER_COMMAND_BUFFER,
+};
+
+struct air_argbuf_layout_member {
+   unsigned id;      /* [[id(n)]] */
+   unsigned offset;  /* bytes into the set */
+   unsigned size;    /* 8 for a descriptor */
+   enum air_argbuf_member_kind kind;
+};
+
+struct air_argbuf_layout {
+   unsigned metal_index;
+   unsigned encoded_length, alignment;
+   unsigned num_members;
+   struct air_argbuf_layout_member *members;
+};
+
 struct air_varying {
    const char *name;  /* the AIR name that links vertex to fragment */
    unsigned slot;     /* gl_varying_slot assigned by the translator */
@@ -443,6 +501,11 @@ struct air_shader_info {
     * runtime_address_bindings[k], 0 when nothing is bound there. */
    unsigned num_runtime_addresses;
    unsigned runtime_address_bindings[8];
+
+   /* the argument buffers' layouts (struct air_argbuf_layout; our port),
+    * with interface_only */
+   unsigned num_argbuf_layouts;
+   struct air_argbuf_layout *argbuf_layouts;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

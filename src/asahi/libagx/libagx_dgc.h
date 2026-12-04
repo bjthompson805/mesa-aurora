@@ -1106,6 +1106,32 @@ struct libagx_robust_index_draw {
 static_assert(sizeof(struct libagx_robust_index_draw) == 32,
               "robust index batch host/device ABI");
 
+/* Metal indirect command buffers (src/asahi/metal): one executed command's
+ * slot in a render pass's VDM stream, which libagx_metal_icb_patch fills from
+ * the command (compiler/air/nir_air.h AIR_ICB_*): its direct Index List, then
+ * a non-returning Stream Link to EMPTY_DRAW_JUMP, the compact address of the
+ * slot's end; only the link for a command that draws nothing. */
+struct libagx_metal_icb_slot {
+   uint64_t vdm;
+   uint64_t command;
+   uint64_t empty_draw_jump;
+   uint32_t index; /* the command's index in its buffer */
+   uint32_t pad;
+};
+static_assert(sizeof(struct libagx_metal_icb_slot) == 32,
+              "Metal ICB slot host/device ABI");
+
+/* The slot's size: the longer direct Index List and the link. */
+static inline unsigned
+libagx_metal_icb_slot_size(enum agx_chip chip)
+{
+   const unsigned indexed = agx_vdm_draw_size(
+      chip, agx_draw_indexed(1, 1, 0, 0, 0, 0, 4, AGX_INDEX_SIZE_U32, false));
+   const unsigned plain = agx_vdm_draw_size(
+      chip, (struct agx_draw){.b = agx_3d(1, 1, 1)});
+   return MAX2(indexed, plain) + 8;
+}
+
 /* Software task stage (G17P): one record per task draw. The task kernel
  * stores each workgroup's child grid and payload in its entry, and raises
  * max_children to its child count; the mesh object and mesh shader read them

@@ -177,10 +177,14 @@ _Static_assert(AGX_METAL_DRAW_OFFSET % 4 == 0, "draw words are aligned");
 
 /* Binds a shader from air_to_nir to the argument table: buffer and constant
  * data accesses by Metal index become loads through the table, textures,
- * samplers and images bindless handles on its records (descriptor set 0).
- * Returns true, or false with *error set on a form it does not handle.
+ * samplers and images bindless handles on its records (descriptor set 0). An
+ * argument buffer's numbers (INFO's argbuf_whole resources) are read through
+ * the set's own Metal index. Returns true, or false with *error set on a form
+ * it does not handle.
  */
-bool agx_metal_lower_bindings(struct nir_shader *nir, const char **error);
+struct air_shader_info;
+bool agx_metal_lower_bindings(struct nir_shader *nir, const struct air_shader_info *info,
+                              const char **error);
 
 /* The last step: descriptor set 0 (bindless handles' desc_set, and
  * load_descriptor_set_agx) becomes the table's preamble uniform, as

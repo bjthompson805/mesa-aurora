@@ -934,6 +934,78 @@ namespace {
       }, 1, true);
    }
 
+   /* an indirect command buffer encoded on the GPU (tritest.metal
+    * icb_encode: command 0 a draw with vertexStart 6 / baseInstance 9,
+    * command 1 indexed from a kernel-chosen pointer with baseVertex 5 /
+    * baseInstance 4, command 2 empty, and the range {1, 1}), executed in
+    * three passes of the same command buffer with tri_vs_bases (the
+    * triangle coloured base vertex, base instance): range {0, 1} gives
+    * (6, 9, 0), the GPU's range (5, 4, 0), range {2, 1} nothing */
+   bool testRenderIcb() {
+      auto encodeFunction = triLibrary->newFunction("icb_encode");
+      auto encodeState = encodeFunction ? device->newComputePipelineState(encodeFunction) : nullptr;
+      auto argumentEncoder = encodeFunction ? encodeFunction->newArgumentEncoder(0) : nullptr;
+      auto state = renderPipeline("tri_vs_bases", "tri_fs_colour", colourTarget());
+      Indium::IndirectCommandBufferDescriptor icbd {};
+      icbd.commandTypes = Indium::IndirectCommandType::Draw | Indium::IndirectCommandType::DrawIndexed;
+      icbd.inheritPipelineState = icbd.inheritBuffers = true;
+      auto icb = device->newIndirectCommandBuffer(icbd, 3, shared);
+      if (!encodeState || !argumentEncoder || !state || !icb) {
+         std::printf("render_icb: FAIL: pipeline %d, argument encoder %d, render pipeline %d, ICB %d\n",
+                     !!encodeState, !!argumentEncoder, !!state, !!icb);
+         return false;
+      }
+      std::printf("render_icb: argument encoder: %zu bytes, alignment %zu\n",
+                  argumentEncoder->encodedLength(), argumentEncoder->alignment());
+      auto args = device->newBuffer(argumentEncoder->encodedLength(), shared);
+      const uint32_t indices[6] = { 9, 9, 0, 1, 2, 9 };
+      auto indexBuffer = device->newBuffer(indices, sizeof(indices), shared);
+      auto range = device->newBuffer(8, shared);
+      std::memset(range->contents(), 0, 8);
+      argumentEncoder->setArgumentBuffer(args, 0);
+      argumentEncoder->setIndirectCommandBuffer(icb, 0);
+      const uint32_t triangle = 3; /* primitive_type::triangle */
+
+      std::shared_ptr<Indium::Texture> colour[3];
+      for (auto &c : colour)
+         c = target(Indium::PixelFormat::RGBA8Unorm);
+      auto buffer = queue->commandBuffer();
+      auto compute = buffer->computeCommandEncoder();
+      compute->setComputePipelineState(encodeState);
+      compute->setBuffer(args, 0, 0);
+      compute->setBuffer(indexBuffer, 0, 1);
+      compute->setBuffer(range, 0, 2);
+      compute->setBytes(&triangle, 4, 3);
+      compute->useResource(icb, Indium::ResourceUsage::Write);
+      compute->dispatchThreadgroups(Indium::Size { 1, 1, 1 }, Indium::Size { 3, 1, 1 });
+      compute->endEncoding();
+      for (unsigned k = 0; k < 3; k++) {
+         auto encoder = buffer->renderCommandEncoder(pass(colour[k], Indium::LoadAction::Clear));
+         encoder->setRenderPipelineState(state);
+         if (k == 1)
+            encoder->executeCommandsInBuffer(icb, range, 0);
+         else
+            encoder->executeCommandsInBuffer(icb, Indium::Range<size_t> { k, 1 });
+         encoder->endEncoding();
+      }
+      if (!run(buffer, "render_icb"))
+         return false;
+      const uint32_t *r = static_cast<const uint32_t *>(range->contents());
+      std::printf("render_icb: range {%u, %u}\n", r[0], r[1]);
+      const uint32_t want[3] = { rgba(6, 9, 0, 255), rgba(5, 4, 0, 255), rgba(0, 0, 0, 255) };
+      bool ok = true;
+      const uint32_t black = rgba(0, 0, 0, 255);
+      for (unsigned k = 0; k < 3; k++) {
+         const uint32_t lit = want[k];
+         char what[32];
+         std::snprintf(what, sizeof(what), "render_icb pass %u", k);
+         ok = checkTexels(what, texels(colour[k]), [lit, black](unsigned x, unsigned y) {
+            return x < y ? lit : black;
+         }, 1, true) && ok;
+      }
+      return ok;
+   }
+
    /* two passes on one target in one command buffer: tri_vs + tri_fs_tex
     * samples a 64x64 RGBA8 texture of (4x, 4y, 128, 255) (nearest) over the
     * lower-left triangle; then a pass that loads it and draws the other
@@ -1086,6 +1158,7 @@ int main(int argc, char **argv) {
          ok = testRenderStencil() && ok;
          ok = testRenderMSAA(4) && ok;
          ok = testRenderMSAA(2) && ok;
+         ok = testRenderIcb() && ok;
       }
       triLibrary.reset();
    }

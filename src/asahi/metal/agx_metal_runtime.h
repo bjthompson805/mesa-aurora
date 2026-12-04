@@ -130,6 +130,43 @@ unsigned agx_metal_table_max_samplers(void);
 unsigned agx_metal_table_texture_offset(unsigned index);
 unsigned agx_metal_table_sampler_offset(unsigned index);
 
+/* -- argument buffers and indirect command buffers ------------------------ */
+
+/* compiler/air/nir_air.h's air_argbuf_member_kind */
+enum agx_metal_argument_kind {
+   AGX_METAL_ARGUMENT_BUFFER,
+   AGX_METAL_ARGUMENT_TEXTURE,
+   AGX_METAL_ARGUMENT_SAMPLER,
+   AGX_METAL_ARGUMENT_CONSTANT,
+   AGX_METAL_ARGUMENT_COMMAND_BUFFER,
+};
+
+struct agx_metal_argument {
+   unsigned id;     /* [[id(n)]] */
+   unsigned offset; /* bytes into the set */
+   unsigned size;
+   enum agx_metal_argument_kind kind;
+};
+
+/* What an argument encoder of a function's argument buffer at Metal
+ * [[buffer(BUFFER_INDEX)]] writes, from the function's metadata alone
+ * (nir_air.h air_argbuf_layout): its encodedLength, alignment (0: not given)
+ * and members. malloc'd (free it); NULL with *why (malloc'd) when the
+ * function has no argument buffer there or its interface is not read. */
+struct agx_metal_argument_layout {
+   unsigned encoded_length, alignment;
+   unsigned nr_members;
+   struct agx_metal_argument members[];
+};
+struct agx_metal_argument_layout *agx_metal_argument_layout(const void *bitcode, size_t size,
+                                                            unsigned buffer_index, char **why);
+
+/* The bytes of one command of an indirect command buffer as a kernel writes
+ * it (nir_air.h AIR_ICB_COMMAND_SIZE); a command of zeroes is empty. A
+ * command_buffer member of an argument buffer holds the GPU address of the
+ * first. */
+unsigned agx_metal_icb_command_size(void);
+
 #ifdef __cplusplus
 }
 #endif

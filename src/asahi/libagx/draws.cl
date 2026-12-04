@@ -585,3 +585,69 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
       .z = depth,
    };
 }
+
+/*
+ * Metal indirect command buffers (src/asahi/metal): the slots a render pass
+ * reserved for the commands it executes (struct libagx_metal_icb_slot), filled
+ * from the commands a kernel wrote (compiler/air/nir_air.h AIR_ICB_*) once
+ * they are there. A command draws when it is in the execution range (RANGE,
+ * Metal's MTLIndirectCommandBufferExecutionRange {location, length}, when the
+ * range is the GPU's), holds a draw with nonzero counts, and its primitive is
+ * of the class the pass's state was built for (OBJECT_CLASS: 0 points, 1
+ * lines, 2 triangles); a draw of another class is skipped and STATUS gets bit
+ * 0, a draw the Index List refuses bit 1, for the runtime to report. Whatever
+ * the command, the slot ends in a link to its end.
+ */
+KERNEL(32)
+libagx_metal_icb_patch(constant struct libagx_metal_icb_slot *slots,
+                       uint32_t nr_slots, global uint32_t *range,
+                       global uint32_t *status, uint32_t object_class,
+                       enum agx_chip chip)
+{
+   uint i = cl_global_id.x;
+   if (i >= nr_slots)
+      return;
+
+   constant struct libagx_metal_icb_slot *slot = slots + i;
+   global uint32_t *out = (global uint32_t *)slot->vdm;
+   global uint32_t *cmd = (global uint32_t *)slot->command;
+   const uint32_t kind = cmd[0], prim = cmd[1], count = cmd[2];
+   const uint32_t instances = cmd[3], first = cmd[4];
+   const uint64_t ib = cmd[6] | ((uint64_t)cmd[7] << 32);
+
+   /* MTLPrimitiveType, which the AIR passes as is */
+   const enum agx_primitive topologies[] = {
+      AGX_PRIMITIVE_POINTS, AGX_PRIMITIVE_LINES, AGX_PRIMITIVE_LINE_STRIP,
+      AGX_PRIMITIVE_TRIANGLES, AGX_PRIMITIVE_TRIANGLE_STRIP,
+   };
+   const uint32_t classes[] = {0, 1, 1, 2, 2};
+   bool draw = (!range || (slot->index >= range[0] &&
+                           slot->index - range[0] < range[1])) &&
+               kind >= 1 && kind <= 3 && prim <= 4 && count && instances;
+   if (draw && classes[prim] != object_class) {
+      atomic_fetch_or((volatile global atomic_uint *)status, 1u);
+      draw = false;
+   }
+
+   if (draw) {
+      const bool indexed = kind != 1;
+      const enum agx_index_size size =
+         kind == 2 ? AGX_INDEX_SIZE_U16 : AGX_INDEX_SIZE_U32;
+      const uint64_t span_B = (uint64_t)count << (kind == 2 ? 1 : 2);
+      struct agx_vdm_index_list_direct_words words;
+      if (agx_vdm_index_list_direct_pack_words(
+             chip, (uint8_t)topologies[prim], indexed, false,
+             indexed ? (uint8_t)size : 0, indexed ? ib : 0, count, instances,
+             first,
+             indexed ? (uint32_t)(agx_index_fetch_window_B(ib, span_B) >> 2) : 0,
+             &words)) {
+         for (unsigned w = 0; w < words.count; ++w)
+            *out++ = words.words[w];
+      } else {
+         atomic_fetch_or((volatile global atomic_uint *)status, 2u);
+      }
+   }
+
+   *out++ = 0x80000000u | (uint32_t)(slot->empty_draw_jump >> 32);
+   *out++ = (uint32_t)slot->empty_draw_jump;
+}

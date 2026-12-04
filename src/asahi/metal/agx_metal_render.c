@@ -18,7 +18,11 @@
 #include "agx_metal.h"
 #include "agx_metal_dispatch.h"
 #include "agx3_graphics_program.h"
+#include "agx_metal_dispatch.h"
 #include "asahi/compiler/agx_nir.h"
+#include "asahi/genxml/agx3_cmdstream.h"
+#include "asahi/lib/agx3_compute_program_core.h"
+#include "compiler/air/nir_air.h"
 #include "asahi/layout/layout.h"
 #include "asahi/lib/agx_abi.h"
 #include "asahi/lib/agx_bg_eot.h"
@@ -71,6 +75,8 @@ _Static_assert(offsetof(struct mtl_draw_indirect, baseInstance) ==
                offsetof(struct mtl_draw_indexed_indirect, baseInstance) ==
                   offsetof(struct mtl_draw_indexed_indirect, baseVertex) + 4,
                "the base vertex and instance are adjacent");
+_Static_assert(AIR_ICB_BASE_INSTANCE_OFFSET == AIR_ICB_FIRST_OFFSET + 4,
+               "an indirect command buffer's base vertex and instance are adjacent");
 
 #define REFUSE(...)                                                            \
    do {                                                                        \
@@ -643,7 +649,23 @@ struct agx_metal_pass {
    unsigned draws;
    /* an upper bound of the pass's primitives (hk's g17p_primitive_bound) */
    uint64_t primitive_bound;
+   /* indirect command buffers: every executed command's reserved slot in the
+    * VDM stream (struct icb_slot) and every execution (struct icb_exec),
+    * filled on the GPU before the pass (libagx_metal_icb_patch) */
+   struct util_dynarray icb_slots, icb_execs;
    bool failed;
+};
+
+struct icb_slot {
+   uint32_t vdm_offset; /* in the stream */
+   uint32_t index;      /* the command's index in its buffer */
+   uint64_t command;
+};
+
+struct icb_exec {
+   unsigned first_slot, nr_slots;
+   uint64_t range;
+   uint32_t object_class;
 };
 
 static uint64_t
@@ -1099,6 +1121,8 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
    util_dynarray_init(&pass->vdm, NULL);
    util_dynarray_init(&pass->scissors, NULL);
    util_dynarray_init(&pass->depth_biases, NULL);
+   util_dynarray_init(&pass->icb_slots, NULL);
+   util_dynarray_init(&pass->icb_execs, NULL);
 
    /* every attachment has the pass's sample count (Metal's rule for a
     * render pass); a resolve target one sample */
@@ -1209,6 +1233,8 @@ agx_metal_pass_abort(struct agx_metal_pass *pass)
    util_dynarray_fini(&pass->vdm);
    util_dynarray_fini(&pass->scissors);
    util_dynarray_fini(&pass->depth_biases);
+   util_dynarray_fini(&pass->icb_slots);
+   util_dynarray_fini(&pass->icb_execs);
    free(pass);
 }
 
@@ -1391,9 +1417,13 @@ agx_primitive_of(enum agx_metal_primitive p)
    }
 }
 
-bool
-agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
-                    const char **why)
+/* One draw. COMMAND: 0, or the GPU address of an indirect command buffer's
+ * command (nir_air.h AIR_ICB_*, number INDEX in its buffer) that this draw
+ * runs: D's state, the command's base vertex and instance, and in place of
+ * the draw record a slot the GPU fills before the pass (icb_slots). */
+static bool
+pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d, uint64_t command,
+          uint32_t index, const char **why)
 {
    const struct agx_metal_render_pipeline *p = d->pipeline;
    const struct agx_metal_allocator *alloc = pass->alloc;
@@ -1418,9 +1448,9 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
       REFUSE("index size");
    if (d->indirect && ((d->indirect & 3) || d->indirect >= (UINT64_C(1) << 48)))
       REFUSE("indirect arguments misaligned or out of range");
-   if (!d->indirect && !d->instance_count)
+   if (!d->indirect && !command && !d->instance_count)
       return true; /* nothing to draw */
-   if (!d->indirect && (d->index_size ? d->index_count : d->vertex_count) == 0)
+   if (!d->indirect && !command && (d->index_size ? d->index_count : d->vertex_count) == 0)
       return true;
 
    /* the uniform ranges: hk_g17p_graphics_uniform_ranges
@@ -1478,7 +1508,8 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
        * vertex program loads when it runs */
       const uint32_t params[] = {d->index_size ? (uint32_t)d->base_vertex : d->vertex_start,
                                  d->base_instance};
-      const uint64_t address = !d->indirect ? alloc_upload(alloc, AGX_METAL_MEM_DATA, params, sizeof(params), 4)
+      const uint64_t address = command ? command + AIR_ICB_FIRST_OFFSET
+                               : !d->indirect ? alloc_upload(alloc, AGX_METAL_MEM_DATA, params, sizeof(params), 4)
                                : d->index_size ? d->indirect + offsetof(struct mtl_draw_indexed_indirect, baseVertex)
                                                : d->indirect + offsetof(struct mtl_draw_indirect, vertexStart);
       vs_ranges[vs_count++] = (struct agx3_ioto_uniform_range){
@@ -1817,16 +1848,27 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
    }
    const enum agx_chip record_chip = agx_vdm_index_list_record_chip(CHIP);
    const enum agx_primitive topology = agx_primitive_of(d->primitive);
-   if (!agx_vdm_draw_supported(record_chip, draw, topology))
+   if (!command && !agx_vdm_draw_supported(record_chip, draw, topology))
       REFUSE("draw record refused");
    /* the restart index an indexed indirect packet's own state update
     * carries: hk_draw_restart_index without restart (8302-8311); a direct
     * record has none */
    const uint32_t restart_index = draw.indexed ? agx_primitive_restart_index(draw.index_size) : 0;
-   uint32_t words[32];
-   uint32_t *end = agx_vdm_draw(words, record_chip, draw, topology, restart_index);
-   util_dynarray_append_array(&pass->vdm, uint8_t, words,
-                              (size_t)((uint8_t *)end - (uint8_t *)words));
+   if (command) {
+      /* an indirect command buffer's command: its slot, zero until
+       * libagx_metal_icb_patch fills it (agx_metal_pass_end) */
+      const struct icb_slot slot = {pass->vdm.size, index, command};
+      util_dynarray_append(&pass->icb_slots, slot);
+      uint8_t *zero = util_dynarray_grow(&pass->vdm, uint8_t, libagx_metal_icb_slot_size(record_chip));
+      if (!zero)
+         REFUSE("out of memory");
+      memset(zero, 0, libagx_metal_icb_slot_size(record_chip));
+   } else {
+      uint32_t words[32];
+      uint32_t *end = agx_vdm_draw(words, record_chip, draw, topology, restart_index);
+      util_dynarray_append_array(&pass->vdm, uint8_t, words,
+                                 (size_t)((uint8_t *)end - (uint8_t *)words));
+   }
 
    /* the render resources: hk_m5_note_render_resources (1750-1854) */
    pass->vs_resources.stage = 0;
@@ -1838,7 +1880,7 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
    pass->fs_resources.primary_bytes = MAX3(pass->fs_resources.primary_bytes,
       p->linked_fs.scratch_size, p->linked_fs.agx3_spectpr_scratch_size);
    pass->draws++;
-   if (d->indirect) {
+   if (d->indirect || command) {
       /* the count is the GPU's (hk_g17p_emit_indirect_record, 13814-13815) */
       pass->primitive_bound = UINT64_MAX;
       return true;
@@ -1856,6 +1898,211 @@ agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
 
 fail:
    pass->failed = true;
+   return false;
+}
+
+bool
+agx_metal_pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
+                    const char **why)
+{
+   return pass_draw(pass, d, 0, 0, why);
+}
+
+bool
+agx_metal_pass_execute(struct agx_metal_pass *pass, const struct agx_metal_draw *d,
+                       uint64_t commands, uint32_t first, uint32_t count, uint64_t range,
+                       const char **why)
+{
+   if (pass->failed)
+      REFUSE("the pass already failed");
+   if (!commands || (commands & 7) || (range & 3) || d->indirect)
+      REFUSE("indirect command buffer misaligned, or an indirect draw's state");
+   const struct icb_exec exec = {
+      .first_slot = util_dynarray_num_elements(&pass->icb_slots, struct icb_slot),
+      .nr_slots = count,
+      .range = range,
+      .object_class = d->primitive == AGX_METAL_PRIM_POINTS ? 0
+                      : d->primitive == AGX_METAL_PRIM_LINES ||
+                              d->primitive == AGX_METAL_PRIM_LINE_STRIP
+                         ? 1
+                         : 2,
+   };
+   for (uint32_t i = 0; i < count; i++) {
+      const uint64_t index = (uint64_t)first + i;
+      if (index > UINT32_MAX)
+         REFUSE("command index out of range");
+      if (!pass_draw(pass, d, commands + index * AIR_ICB_COMMAND_SIZE, (uint32_t)index, why))
+         return false;
+   }
+   if (count)
+      util_dynarray_append(&pass->icb_execs, exec);
+   return true;
+
+fail:
+   pass->failed = true;
+   return false;
+}
+
+/* A libagx precompiled kernel over THREADS threads (rounded up to whole
+ * workgroups; the kernel checks its bound) with DATA as its arguments,
+ * appended with the strong barrier to the CDM stream CDM + *LENGTH, as
+ * hk_dispatch_precomp_m5 launches one (hk_cmd_dispatch.c:1645-1790): the
+ * arguments at the precompiled ABI's uniforms, rodata, the state-loader
+ * program, a direct launch of global threads. */
+static bool
+precomp_append(struct agx_metal_render_context *ctx, enum libagx_program idx, uint32_t threads,
+               const void *data, size_t data_size, const struct agx_metal_allocator *alloc,
+               void *cdm, size_t capacity, size_t *length,
+               struct agx_metal_compute_resources *resources, const char **why)
+{
+   struct agx_precompiled_shader *prog = agx_get_precompiled(&ctx->bg_eot, idx);
+   if (!prog || !prog->bo || !prog->info.main_size || !prog->info.nr_gprs ||
+       prog->info.nr_preamble_gprs || prog->info.printf_uniform || prog->info.agx3_tps_size ||
+       prog->info.local_size || !prog->info.agx3_staging_known ||
+       (prog->info.rodata.size_16 && !prog->rodata_offset) ||
+       !prog->b.workgroup.x || prog->b.workgroup.y != 1 || prog->b.workgroup.z != 1 ||
+       !threads || data_size == 0 || data_size > 4096)
+      REFUSE("a precompiled kernel this launch does not handle");
+
+   /* hk_agx3_g17p_precompiled_data_layout: whole dwords */
+   const uint32_t upload_B = ALIGN_POT((uint32_t)data_size, 4);
+   void *args_cpu;
+   const uint64_t args = alloc->alloc(alloc->ctx, AGX_METAL_MEM_DATA, upload_B, 4, &args_cpu);
+   void *program_cpu;
+   const uint64_t program_va = alloc->alloc(alloc->ctx, AGX_METAL_MEM_PROGRAM,
+                                            AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE,
+                                            AGX_IOTO_PROGRAM_ALIGNMENT, &program_cpu);
+   if (!args || !program_va)
+      REFUSE("out of memory");
+   memset(args_cpu, 0, upload_B);
+   memcpy(args_cpu, data, data_size);
+   struct agx3_ioto_uniform_range ranges[2] = {{
+      .start_halfs = AGX_ABI_AGX3_PRECOMP_ARG_HALFS,
+      .size_halfs = upload_B / 2,
+      .address = args,
+   }};
+   unsigned nr_ranges = 1;
+   if (prog->info.rodata.size_16) {
+      ranges[nr_ranges++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = prog->info.rodata.base_uniform,
+         .size_halfs = prog->info.rodata.size_16,
+         .address = prog->ptr + prog->rodata_offset,
+      };
+   }
+   size_t bound;
+   if (!agx3_g17g_graphics_program_bound(CHIP, ranges, nr_ranges, &bound) ||
+       bound > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
+      REFUSE("the precompiled kernel's state-loader program");
+   const uint64_t shader_va = prog->ptr + prog->entry_offset;
+   const struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = program_va,
+      .shader_va = shader_va,
+      .uniform_ranges = ranges,
+      .uniform_range_count = nr_ranges,
+      .shader_binary_size = prog->info.main_size,
+      .scratch_size = 0,
+      .nr_gprs = prog->info.nr_gprs,
+      .compiler_d_valid = prog->info.agx3_staging_known,
+      .compiler_d = (uint32_t)prog->info.agx3_staging_halfs * 2,
+      .threadgroup_memory_size_B = 0,
+   };
+   struct agx3_g17p_graphics_program program;
+   struct agx3_g17p_native_compute_program_desc launch_desc = {
+      .program_va = program_va,
+      .shader_va = shader_va,
+   };
+   struct agx3_compute_program launch;
+   if (!agx3_g17g_compute_program_generate(CHIP, &desc, &program) ||
+       !agx3_cdm_direct_template_sources_compute(false, false, false,
+                                                 &launch_desc.launch_sources) ||
+       !agx3_m5_native_compute_program_bind(CHIP, &launch_desc, &launch))
+      REFUSE("the precompiled kernel's launch");
+   memcpy(program_cpu, program.bytes, program.length);
+
+   const uint32_t local = prog->b.workgroup.x;
+   const struct agx3_compute_direct_grid grid = {
+      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+      .size = {DIV_ROUND_UP(threads, local) * local, 1, 1},
+      .local_size = {local, 1, 1},
+      .dimensions = 1,
+   };
+   struct agx3_compute_dispatch_sink sink = {
+      .data = (uint8_t *)cdm + *length,
+      .capacity = capacity - *length,
+   };
+   if (*length > capacity || !agx3_m5_native_compute_dispatch_append(&launch, &grid, 5, &sink))
+      REFUSE("the precompiled kernel's CDM launch");
+   *length += sink.length;
+   *resources = (struct agx_metal_compute_resources){.threads = local};
+   return true;
+
+fail:
+   return false;
+}
+
+/* The pre-pass of a pass that executes indirect command buffers: one
+ * libagx_metal_icb_patch launch per execution, filling its slots in the
+ * uploaded stream at VDM, in a CDM stream of its own (OUT's pre_*), with the
+ * status word the kernel reports skipped commands in. */
+static bool
+icb_prepass(struct agx_metal_pass *pass, uint64_t vdm, struct agx_metal_command *out,
+            const char **why)
+{
+   const struct agx_metal_allocator *alloc = pass->alloc;
+   const enum agx_chip record_chip = agx_vdm_index_list_record_chip(CHIP);
+   const unsigned slot_size = libagx_metal_icb_slot_size(record_chip);
+   const unsigned nr_slots = util_dynarray_num_elements(&pass->icb_slots, struct icb_slot);
+   const unsigned nr_execs = util_dynarray_num_elements(&pass->icb_execs, struct icb_exec);
+
+   struct libagx_metal_icb_slot *slots = calloc(nr_slots, sizeof(*slots));
+   if (!slots)
+      REFUSE("out of memory");
+   for (unsigned i = 0; i < nr_slots; i++) {
+      const struct icb_slot *s = util_dynarray_element(&pass->icb_slots, struct icb_slot, i);
+      slots[i] = (struct libagx_metal_icb_slot){
+         .vdm = vdm + s->vdm_offset, .command = s->command, .index = s->index};
+      if (!agx_m5_vdm_compact(vdm + s->vdm_offset + slot_size, &slots[i].empty_draw_jump)) {
+         free(slots);
+         REFUSE("the VDM stream is outside the M5 driver window");
+      }
+   }
+   const uint64_t slots_va = alloc_upload(alloc, AGX_METAL_MEM_DATA, slots,
+                                          nr_slots * sizeof(*slots), 8);
+   free(slots);
+   void *status_cpu;
+   const uint64_t status = alloc->alloc(alloc->ctx, AGX_METAL_MEM_DATA, 4, 4, &status_cpu);
+   void *cdm_cpu;
+   const size_t capacity = nr_execs * AGX_METAL_LAUNCH_CDM_SIZE + AGX_METAL_CDM_TERMINATE_SIZE;
+   const uint64_t cdm = alloc->alloc(alloc->ctx, AGX_METAL_MEM_DATA, capacity, 4096, &cdm_cpu);
+   out->pre_resources = calloc(nr_execs, sizeof(*out->pre_resources));
+   if (!slots_va || !status || !cdm || !out->pre_resources)
+      REFUSE("out of memory");
+   memset(status_cpu, 0, 4);
+
+   size_t length = 0;
+   for (unsigned e = 0; e < nr_execs; e++) {
+      const struct icb_exec *x = util_dynarray_element(&pass->icb_execs, struct icb_exec, e);
+      const struct libagx_metal_icb_patch_args args = {
+         .slots = slots_va + x->first_slot * sizeof(struct libagx_metal_icb_slot),
+         .nr_slots = x->nr_slots,
+         .range = x->range,
+         .status = status,
+         .object_class = x->object_class,
+         .chip = record_chip,
+      };
+      if (!precomp_append(pass->ctx, LIBAGX_METAL_ICB_PATCH, x->nr_slots, &args, sizeof(args),
+                          alloc, cdm_cpu, capacity, &length, &out->pre_resources[e], why))
+         goto fail;
+   }
+   if (!agx_metal_cdm_terminate(pass->ctx->dev, cdm_cpu, capacity, &length))
+      REFUSE("the pre-pass CDM stream");
+   out->pre_cdm_base = cdm;
+   out->pre_cdm_end = cdm + length;
+   out->nr_pre_resources = nr_execs;
+   out->icb_status = status_cpu;
+   return true;
+
+fail:
    return false;
 }
 
@@ -1891,6 +2138,8 @@ agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
    }
    if (!vdm)
       REFUSE("out of memory");
+   if (pass->icb_execs.size && !icb_prepass(pass, vdm, out, why))
+      goto fail;
 
    /* the resources: hk_cs_init_graphics' tile resources (hk_cmd_buffer.c:
     * 4425-4448) and the draws' */
@@ -2056,6 +2305,8 @@ agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
 
 fail:
    free(payload);
+   free(out->pre_resources);
+   memset(out, 0, sizeof(*out));
    agx_metal_pass_abort(pass);
    return false;
 }
@@ -2063,9 +2314,59 @@ fail:
 void
 agx_metal_command_fini(struct agx_metal_command *cmd)
 {
-   if (cmd->render)
+   if (cmd->render) {
       free(cmd->payload);
+      free(cmd->pre_resources);
+   }
    memset(cmd, 0, sizeof(*cmd));
+}
+
+/* A compute command: its dispatch profiles as a set (agx_metal_submit,
+ * hk_cmd_dispatch.c:1630-1640) before it, after every earlier command */
+static int
+append_compute(struct agx_device *dev, struct util_dynarray *payload, uint64_t base,
+               uint64_t end, const struct agx_metal_compute_resources *res, unsigned nr,
+               unsigned vdm_before, unsigned cdm_before)
+{
+   if (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) {
+      struct util_dynarray records;
+      util_dynarray_init(&records, NULL);
+      for (unsigned r = 0; r < nr; r++) {
+         const struct drm_asahi_compute_program p = {
+            .primary_bytes = res[r].primary_bytes,
+            .threadgroup_bytes = res[r].threadgroup_bytes,
+            .threads = res[r].threads,
+         };
+         bool seen = false;
+         util_dynarray_foreach(&records, struct drm_asahi_compute_program, q)
+            seen |= !memcmp(q, &p, sizeof(p));
+         if (!seen)
+            util_dynarray_append(&records, p);
+      }
+      if (records.size > UINT16_MAX) { /* hk_queue.c:1983 */
+         util_dynarray_fini(&records);
+         return -E2BIG;
+      }
+      const struct drm_asahi_cmd_header rh = {
+         .cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES,
+         .size = records.size,
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      util_dynarray_append(payload, rh);
+      util_dynarray_append_array(payload, uint8_t, records.data, records.size);
+      util_dynarray_fini(&records);
+   }
+   struct drm_asahi_cmd_header ch = agx_cmd_header(true, 0, 0);
+   ch.vdm_barrier = MIN2(vdm_before, DRM_ASAHI_BARRIER_NONE - 1);
+   ch.cdm_barrier = MIN2(cdm_before, DRM_ASAHI_BARRIER_NONE - 1);
+   const struct drm_asahi_cmd_compute cmd = {
+      .cdm_ctrl_stream_base = base,
+      .cdm_ctrl_stream_end = end,
+   };
+   util_dynarray_append(payload, ch);
+   util_dynarray_append(payload, cmd);
+   return 0;
 }
 
 int
@@ -2078,6 +2379,17 @@ agx_metal_submit_commands(struct agx_device *dev, uint32_t queue_id,
    unsigned vdm_before = 0, cdm_before = 0;
    for (unsigned i = 0; i < count; ++i) {
       const struct agx_metal_command *c = &commands[i];
+      if (c->render && c->pre_cdm_base) {
+         /* the pass's pre-pass (indirect command buffers' slots) */
+         const int ret = append_compute(dev, &payload, c->pre_cdm_base, c->pre_cdm_end,
+                                        c->pre_resources, c->nr_pre_resources, vdm_before,
+                                        cdm_before);
+         if (ret) {
+            util_dynarray_fini(&payload);
+            return ret;
+         }
+         cdm_before++;
+      }
       if (c->render) {
          /* the pass's resources header and command, with the serialized
           * barriers set on the command (hk_drm_prior_core.h:25-34): wait
@@ -2096,48 +2408,13 @@ agx_metal_submit_commands(struct agx_device *dev, uint32_t queue_id,
          }
          vdm_before++;
       } else {
-         if (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) {
-            /* the stream's dispatch profiles as a set (agx_metal_submit,
-             * hk_cmd_dispatch.c:1630-1640), before the command */
-            const struct agx_metal_compute_resources *res = c->compute_resources;
-            struct util_dynarray records;
-            util_dynarray_init(&records, NULL);
-            for (unsigned r = 0; r < c->nr_compute_resources; r++) {
-               const struct drm_asahi_compute_program p = {
-                  .primary_bytes = res[r].primary_bytes,
-                  .threadgroup_bytes = res[r].threadgroup_bytes,
-                  .threads = res[r].threads,
-               };
-               bool seen = false;
-               util_dynarray_foreach(&records, struct drm_asahi_compute_program, q)
-                  seen |= !memcmp(q, &p, sizeof(p));
-               if (!seen)
-                  util_dynarray_append(&records, p);
-            }
-            if (records.size > UINT16_MAX) { /* hk_queue.c:1983 */
-               util_dynarray_fini(&records);
-               util_dynarray_fini(&payload);
-               return -E2BIG;
-            }
-            const struct drm_asahi_cmd_header rh = {
-               .cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES,
-               .size = records.size,
-               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
-               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
-            };
-            util_dynarray_append(&payload, rh);
-            util_dynarray_append_array(&payload, uint8_t, records.data, records.size);
-            util_dynarray_fini(&records);
+         const int ret = append_compute(dev, &payload, c->cdm_base, c->cdm_end,
+                                        c->compute_resources, c->nr_compute_resources,
+                                        vdm_before, cdm_before);
+         if (ret) {
+            util_dynarray_fini(&payload);
+            return ret;
          }
-         struct drm_asahi_cmd_header ch = agx_cmd_header(true, 0, 0);
-         ch.vdm_barrier = MIN2(vdm_before, DRM_ASAHI_BARRIER_NONE - 1);
-         ch.cdm_barrier = MIN2(cdm_before, DRM_ASAHI_BARRIER_NONE - 1);
-         const struct drm_asahi_cmd_compute cmd = {
-            .cdm_ctrl_stream_base = c->cdm_base,
-            .cdm_ctrl_stream_end = c->cdm_end,
-         };
-         util_dynarray_append(&payload, ch);
-         util_dynarray_append(&payload, cmd);
          cdm_before++;
       }
    }

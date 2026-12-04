@@ -327,3 +327,62 @@ agx_metal_table_sampler_offset(unsigned index)
 {
    return AGX_METAL_SAMPLERS_OFFSET + index * AGX_METAL_SAMPLER_STRIDE;
 }
+
+struct agx_metal_argument_layout *
+agx_metal_argument_layout(const void *bitcode, size_t size, unsigned buffer_index, char **why)
+{
+   *why = NULL;
+   void *ctx = ralloc_context(NULL);
+   if (!ctx) {
+      *why = strdup("out of memory");
+      return NULL;
+   }
+   glsl_type_singleton_init_or_ref();
+   const struct air_to_nir_options options = { .interface_only = true };
+   struct air_shader_info info;
+   const char *err = NULL;
+   nir_shader *nir = air_to_nir(ctx, bitcode, size, NULL, &options, &agx_nir_options, &info,
+                                &err);
+   glsl_type_singleton_decref();
+   struct agx_metal_argument_layout *out = NULL;
+   const struct air_argbuf_layout *l = NULL;
+   for (unsigned i = 0; nir && i < info.num_argbuf_layouts; i++) {
+      if (info.argbuf_layouts[i].metal_index == buffer_index)
+         l = &info.argbuf_layouts[i];
+   }
+   if (!nir) {
+      *why = strdup(err ? err : "the function's interface could not be read");
+   } else if (!l) {
+      *why = strdup("no argument buffer at that buffer index");
+   } else {
+      out = malloc(sizeof(*out) + l->num_members * sizeof(out->members[0]));
+      if (!out) {
+         *why = strdup("out of memory");
+      } else {
+         out->encoded_length = l->encoded_length;
+         out->alignment = l->alignment;
+         out->nr_members = l->num_members;
+         for (unsigned k = 0; k < l->num_members; k++) {
+            out->members[k] = (struct agx_metal_argument){
+               .id = l->members[k].id,
+               .offset = l->members[k].offset,
+               .size = l->members[k].size,
+               .kind = (enum agx_metal_argument_kind)l->members[k].kind,
+            };
+         }
+      }
+   }
+   ralloc_free(ctx);
+   return out;
+}
+
+unsigned
+agx_metal_icb_command_size(void)
+{
+   return AIR_ICB_COMMAND_SIZE;
+}
+
+_Static_assert((int)AGX_METAL_ARGUMENT_COMMAND_BUFFER == (int)AIR_ARGBUF_MEMBER_COMMAND_BUFFER &&
+                  (int)AGX_METAL_ARGUMENT_CONSTANT == (int)AIR_ARGBUF_MEMBER_CONSTANT &&
+                  (int)AGX_METAL_ARGUMENT_SAMPLER == (int)AIR_ARGBUF_MEMBER_SAMPLER,
+               "the argument kinds are the front end's");

@@ -331,6 +331,16 @@ void CommandBuffer::complete() {
       agx_metal_syncobj_destroy(_device->agx(), _syncobj);
       _syncobj = 0;
    }
+   /* what the GPU skipped of the indirect command buffers a pass executed
+    * (agx_metal_command icb_status) */
+   for (const auto &s : _streams) {
+      const uint32_t status = s->command.icb_status ? *s->command.icb_status : 0;
+      if (status & 1)
+         log("executeCommandsInBuffer: commands of another primitive class than the pipeline's "
+             "inputPrimitiveTopology were skipped (not handled yet)");
+      if (status & 2)
+         log("executeCommandsInBuffer: draws the hardware's index list refuses were skipped");
+   }
 
    std::vector<std::shared_ptr<Indium::Drawable>> drawables;
    {

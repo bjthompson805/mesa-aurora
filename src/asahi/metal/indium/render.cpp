@@ -174,7 +174,9 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
       log("newRenderPipelineState: %s", why);
       return nullptr;
    }
-   return std::make_shared<RenderPipelineState>(device, vsFunction->compiled(), fsCompiled, pipeline);
+   auto state = std::make_shared<RenderPipelineState>(device, vsFunction->compiled(), fsCompiled, pipeline);
+   state->setInputPrimitiveTopology(d.inputPrimitiveTopology);
+   return state;
 }
 
 DepthStencilState::DepthStencilState(std::shared_ptr<Device> device, const Indium::DepthStencilDescriptor &descriptor)
@@ -691,7 +693,8 @@ static enum agx_metal_primitive primitiveOf(Indium::PrimitiveType type) {
 
 /* One draw: snapshot both stages' tables (with the pipeline's words) into
  * the pass's memory, then agx_metal_pass_draw. */
-void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method) {
+void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method, uint64_t commands,
+                                uint32_t first, uint32_t count, uint64_t range) {
    if (_ended || !_pass || _failed) {
       log("%s: the encoder has ended or failed", method);
       return;
@@ -788,7 +791,16 @@ void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method) {
       d.depth.compare = unsigned(Indium::CompareFunction::Always);
    }
    const char *why = nullptr;
-   if (!agx_metal_pass_draw(_pass, &d, &why)) {
+   if (commands) {
+      /* the commands' primitive class: the pipeline's inputPrimitiveTopology,
+       * triangles when unspecified (my choice) */
+      const auto topology = _pipeline->inputPrimitiveTopology();
+      d.primitive = topology == Indium::PrimitiveTopologyClass::Point ? AGX_METAL_PRIM_POINTS
+                    : topology == Indium::PrimitiveTopologyClass::Line ? AGX_METAL_PRIM_LINES
+                                                                       : AGX_METAL_PRIM_TRIANGLES;
+   }
+   if (commands ? !agx_metal_pass_execute(_pass, &d, commands, first, count, range, &why)
+                : !agx_metal_pass_draw(_pass, &d, &why)) {
       log("%s: %s; the pass is dropped", method, why);
       _failed = true;
    }
@@ -893,4 +905,44 @@ void RenderCommandEncoder::drawIndexedPrimitives(Indium::PrimitiveType type, Ind
       return;
    _retained.push_back(ib);
    draw(d, "drawIndexedPrimitives (indirect)");
+}
+
+/* Indirect command buffers: their draws with the encoder's state (they
+ * inherit the pipeline state and buffers, Device::newIndirectCommandBuffer),
+ * each command's slot filled on the GPU before the pass */
+void RenderCommandEncoder::executeCommands(const std::shared_ptr<Indium::IndirectCommandBuffer> &icb,
+                                           uint32_t first, uint32_t count, uint64_t range,
+                                           const char *method) {
+   auto commands = std::dynamic_pointer_cast<IndirectCommandBuffer>(icb);
+   if (!commands || first > commands->size() || count > commands->size() - first) {
+      log("%s: not an indirect command buffer of this device, or a range past its commands",
+          method);
+      return;
+   }
+   if (!count)
+      return;
+   _retained.push_back(commands);
+   struct agx_metal_draw d {};
+   draw(d, method, commands->va(), first, count, range);
+}
+
+void RenderCommandEncoder::executeCommandsInBuffer(const std::shared_ptr<Indium::IndirectCommandBuffer> &icb,
+                                                   Indium::Range<size_t> range) {
+   if (range.start > UINT32_MAX || range.length > UINT32_MAX) {
+      log("executeCommandsInBuffer: range %zu+%zu", range.start, range.length);
+      return;
+   }
+   executeCommands(icb, uint32_t(range.start), uint32_t(range.length), 0, "executeCommandsInBuffer");
+}
+
+void RenderCommandEncoder::executeCommandsInBuffer(const std::shared_ptr<Indium::IndirectCommandBuffer> &icb,
+                                                   const std::shared_ptr<Indium::Buffer> &indirectRangeBuffer,
+                                                   size_t indirectRangeBufferOffset) {
+   /* every command may run: the GPU's range picks them */
+   const uint64_t range = indirectArguments(indirectRangeBuffer, indirectRangeBufferOffset, 8,
+                                            "executeCommandsInBuffer (indirect range)");
+   if (!range || !icb)
+      return;
+   executeCommands(icb, 0, uint32_t(std::min<size_t>(icb->size(), UINT32_MAX)), range,
+                   "executeCommandsInBuffer (indirect range)");
 }
