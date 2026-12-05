@@ -249,16 +249,20 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, struct lower_ctx *ctx
                                                  AGX_METAL_TEXTURE_PBE),
                                   nir_image_intrinsic_type_bindless);
       return true;
-   case nir_intrinsic_image_levels:
-      /* not one nir_rewrite_image_intrinsic converts */
-      rep = nir_bindless_image_levels(b, intr->def.bit_size,
-                                      texture_handle(b, intr->src[0].ssa,
-                                                     AGX_METAL_TEXTURE_DESCRIPTOR),
-                                      .image_dim = nir_intrinsic_image_dim(intr),
-                                      .image_array = nir_intrinsic_image_array(intr),
-                                      .format = nir_intrinsic_format(intr),
-                                      .access = nir_intrinsic_access(intr));
+   case nir_intrinsic_image_levels: {
+      /* The AGX backend lowers no bindless_image_levels; the texture
+       * descriptor's query_levels it does (agx_nir_lower_texture.c,
+       * lower_tex_crawl), and reads and queries share that descriptor. */
+      nir_def *levels =
+         nir_build_tex(b, nir_texop_query_levels,
+                       .texture_handle = texture_handle(b, intr->src[0].ssa,
+                                                        AGX_METAL_TEXTURE_DESCRIPTOR),
+                       .dim = nir_intrinsic_image_dim(intr),
+                       .is_array = nir_intrinsic_image_array(intr),
+                       .can_speculate = true);
+      rep = nir_u2uN(b, levels, intr->def.bit_size);
       break;
+   }
    default:
       return false;
    }

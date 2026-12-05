@@ -252,6 +252,10 @@ std::shared_ptr<Indium::ComputePipelineState> Device::newComputePipelineState(co
                                  "functions, binary archives or indirect command buffers");
       return nullptr;
    }
+   if (!descriptor.computeFunction) {
+      log("newComputePipelineState: no compute function (nil)");
+      return nullptr;
+   }
    auto function = std::dynamic_pointer_cast<Function>(descriptor.computeFunction);
    if (!function) {
       log("newComputePipelineState: no function of this device");
@@ -909,6 +913,7 @@ std::shared_ptr<Indium::Function> Library::newFunction(const std::string &name) 
          log("%s: %s", name.c_str(), error.c_str());
       return std::make_shared<Function>(_device, shared_from_this(), i, name, type, compiled.shader, error);
    }
+   log("newFunction: no function named %s in the library (%u functions)", name.c_str(), count);
    return nullptr;
 }
 
