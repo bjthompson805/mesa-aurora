@@ -307,7 +307,10 @@ static struct agx_bo *
 upload_code(struct agx_device *dev, const struct agx_shader_part *part, const char *label)
 {
    void *map;
-   struct agx_bo *bo = bo_map(dev, part->info.binary_size, 64,
+   /* a main part can be empty (a void fragment function: the epilog is the
+    * whole program); its BO then only anchors rodata offsets, of which it
+    * has none, and is one 64-byte block (my choice) */
+   struct agx_bo *bo = bo_map(dev, MAX2(part->info.binary_size, 64), 64,
                               AGX_BO_EXEC | AGX_BO_LOW_VA, label, &map);
    if (bo)
       memcpy(map, part->binary, part->info.binary_size);
@@ -333,6 +336,34 @@ default_sample_positions(unsigned nr_samples)
    case 8: return UINT64_C(0x1ffb71d3359db759);
    default: return 0x88;
    }
+}
+
+/* hk_m5_has_color (hk_cmd_draw.c:1857-1864) */
+static bool
+tib_has_colour(const struct agx_tilebuffer_layout *tib)
+{
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      if (tib->logical_format[rt] != PIPE_FORMAT_NONE)
+         return true;
+   }
+   return false;
+}
+
+/* hk_m5_empty_tile_layout_supported (hk_cmd_draw.c:1866-1881): the tile
+ * allocation of a pass without colour, one sample of no bytes, or (several
+ * samples) one eight-byte sample in the multisample tile shapes; not
+ * layered here */
+static bool
+empty_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
+{
+   if (tib_has_colour(tib) || agx_tilebuffer_spills(tib))
+      return false;
+   if (tib->nr_samples <= 1)
+      return tib->sample_size_B == 0 && tib->tile_size == 32 * 32;
+   return tib->sample_size_B == 8 &&
+          ((tib->nr_samples == 2 && tib->tile_size == 32 * 32) ||
+           (tib->nr_samples == 4 && tib->tile_size == 32 * 16) ||
+           (tib->nr_samples == 8 && tib->tile_size == 16 * 16));
 }
 
 struct agx_metal_render_pipeline *
@@ -374,8 +405,6 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
       if (desc->colour_formats[rt] != PIPE_FORMAT_NONE)
          nr_targets = rt + 1;
    }
-   if (!nr_targets)
-      REFUSE("a pipeline without a colour target is not handled yet");
    if (vs->uvs.relocatable)
       REFUSE("relocatable UVS layout not handled (hk_shader.c:9658-9664)");
    if (fs->epilog.sample_shading)
@@ -391,8 +420,10 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
    if (agx_tilebuffer_spills(&p->tib))
       REFUSE("spilled render targets are not handled yet");
    /* the tile layouts the M5's tile programs take (hk_cmd_draw.c:1062,
-    * agx_g17p_rt0_tile_layout_supported) */
-   if (!agx_g17p_rt0_tile_layout_supported(&p->tib))
+    * agx_g17p_rt0_tile_layout_supported), or without a colour target (a
+    * depth or stencil only pipeline) the empty one (hk_build_m5_empty_bg_eot) */
+   if (nr_targets ? !agx_g17p_rt0_tile_layout_supported(&p->tib)
+                  : !empty_tile_layout_supported(&p->tib))
       REFUSE("colour targets outside the M5's tile layouts (agx_g17p_rt0_tile_layout_supported)");
 
    p->vs_code = upload_code(dev, &vs->part, "metal VS code");
@@ -976,6 +1007,38 @@ fail:
    return false;
 }
 
+/* The tile program of a pass without colour (only depth and stencil, which
+ * the render command's ZLS loads and stores): hk_build_m5_empty_bg_eot
+ * (hk_cmd_draw.c:2418-2486), a STOP program with no image operation built
+ * from the one-sample empty-key shader, launched with the pass's real tile
+ * allocation. */
+static bool
+build_empty_tile_program(struct agx_metal_pass *pass, bool store, struct tile_program *out,
+                         const char **why)
+{
+   if (!empty_tile_layout_supported(&pass->tib))
+      REFUSE("a tile allocation without colour outside hk's M5 profile (1866-1881)");
+   struct agx_bg_eot_key key;
+   memset(&key, 0, sizeof(key));
+   key.tib = pass->tib;
+   key.tib.nr_samples = 1;
+   key.tib.sample_size_B = 0;
+   key.tib.tile_size = 32 * 32;
+   key.tib.layered = false;
+   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&pass->ctx->bg_eot, &key);
+   if (!shader || shader->info.binary_size != 4 || shader->info.nr_gprs != 2 ||
+       !shader->info.agx3_staging_known || shader->info.agx3_staging_halfs ||
+       shader->info.scratch_size || shader->info.has_preamble || shader->info.push_count ||
+       shader->info.uses_txf)
+      REFUSE("empty tile shader outside hk's profile");
+   struct agx_tilebuffer_layout tib = pass->tib;
+   tib.nr_samples = MAX2(tib.nr_samples, 1);
+   struct agx3_ioto_uniform_range none[1];
+   return finish_tile_program(pass, shader, &tib, none, 0, store, false, out, why);
+fail:
+   return false;
+}
+
 /* A clear, load or store program of a one-target M5 render:
  * hk_build_bg_eot_program (hk_cmd_draw.c:2683-2877) into hk_build_m5_bg_eot
  * (2489-2678), the target compacted to slot 0 (2504-2525); several targets
@@ -984,6 +1047,8 @@ static bool
 build_tile_program(struct agx_metal_pass *pass, const enum agx_bg_eot_op *ops,
                    bool store, bool final, struct tile_program *out, const char **why)
 {
+   if (!tib_has_colour(&pass->tib))
+      return build_empty_tile_program(pass, store, out, why);
    const struct agx_metal_allocator *alloc = pass->alloc;
    /* the targets in the tile (agx_tilebuffer_compact's count, 2507-2509),
     * whatever their operation */
@@ -1152,8 +1217,13 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
       formats[rt] = colour->format;
       nr_targets = rt + 1;
    }
-   if (!nr_targets)
-      REFUSE("a pass without a colour attachment is not handled yet");
+   /* without colour, the depth or stencil attachment's sample count */
+   if (!nr_targets) {
+      const struct ail_layout *zs = desc->depth.layout ? desc->depth.layout : desc->stencil.layout;
+      if (!zs)
+         REFUSE("a pass without attachments is not handled yet");
+      samples = zs->sample_count_sa;
+   }
    if (desc->depth.layout && desc->depth.format != PIPE_FORMAT_Z32_FLOAT)
       REFUSE("depth formats other than Depth32Float are not handled yet");
    if (desc->stencil.layout && desc->stencil.layout->format != PIPE_FORMAT_S8_UINT)
@@ -1170,7 +1240,9 @@ agx_metal_pass_begin(struct agx_metal_render_context *ctx,
     * against the tile layouts the M5's tile programs take (4695) */
    pass->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, samples, false,
                                                     AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
-   if (agx_tilebuffer_spills(&pass->tib) || !agx_g17p_rt0_tile_layout_supported(&pass->tib))
+   if (agx_tilebuffer_spills(&pass->tib) ||
+       (nr_targets ? !agx_g17p_rt0_tile_layout_supported(&pass->tib)
+                   : !empty_tile_layout_supported(&pass->tib)))
       REFUSE("colour attachments outside the M5's tile layouts");
 
    /* the tile programs: hk_begin_rendering (hk_cmd_draw.c:4754-4779),
@@ -1321,8 +1393,12 @@ build_graphics_program(struct agx_metal_pass *pass, const struct agx_linked_shad
                      .nr_samples = tib->nr_samples,
                      .tile_size_px = tib->tile_size},
    };
-   if (desc.scratch_size)
+   if (desc.scratch_size) {
+      fprintf(stderr, "agx_metal: %s scratch %u (linked %u, spectpr %u, main part %u)\n",
+              fragment ? "fragment" : "vertex", desc.scratch_size, linked->scratch_size,
+              linked->agx3_spectpr_scratch_size, main->info.scratch_size);
       REFUSE("graphics scratch is not handled yet");
+   }
    size_t capacity;
    if (!agx3_g17g_graphics_program_bound(CHIP, ranges, count, &capacity))
       REFUSE("graphics program bound");
@@ -1751,7 +1827,7 @@ pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d, uint64_t 
    fields.fragment_program = fragment_program;
    fields.varying_table = varyings;
    fields.cf_binding_count = cf->nr_bindings;
-   fields.no_color_attachment = false;
+   fields.no_color_attachment = !tib_has_colour(&pass->tib); /* 9716 */
    fields.no_color_writes = p->linked_fs.g17p_colour_classes == 0;
    fields.scissor_enable = true;
    fields.depth_bias_enable = false;

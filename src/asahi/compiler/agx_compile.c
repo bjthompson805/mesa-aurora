@@ -5692,6 +5692,35 @@ agx_lower_g17g_retry_float_operands(agx_context *ctx)
          continue;
       }
 
+      /* Other absolute sources of a half multiply: a saturating one has no
+       * grounded form with a modifier at all (agx3_pack_binary.c takes
+       * hmul.sat only unmodified; WoW's hmul.sat d, |s0|, s1 in a fragment
+       * shader and a kernel), and the plain one with a single absolute
+       * source only for some register assignments. Clear the sign bit into a
+       * temporary, exactly |x| (NaNs and signed zeros included), and
+       * multiply with no modifier. */
+      if ((I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_HMUL) &&
+          I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_16 &&
+          I->src[0].size == AGX_SIZE_16 && I->src[1].size == AGX_SIZE_16 &&
+          (I->src[0].abs || I->src[1].abs) &&
+          !I->src[0].neg && !I->src[1].neg &&
+          !(I->src[0].abs && I->src[0].type == AGX_INDEX_IMMEDIATE) &&
+          !(I->src[1].abs && I->src[1].type == AGX_INDEX_IMMEDIATE)) {
+         agx_builder before = agx_init_builder(ctx, agx_before_instr(I));
+         for (unsigned s = 0; s < 2; ++s) {
+            if (!I->src[s].abs)
+               continue;
+            agx_index x = I->src[s];
+            x.abs = false;
+            agx_index magnitude = agx_temp(ctx, AGX_SIZE_16);
+            agx_bitop_to(&before, magnitude, x,
+                         agx_mov_imm(&before, 16, 0x7fff), 0x8 /* AND */);
+            I->src[s] = magnitude;
+         }
+         progress = true;
+         continue;
+      }
+
       /* An f32 -> f16 conversion of a negated or absolute source
        * (fadd(-x, -0.0) into a half) has no grounded form; convert x and
        * set the half's sign: XOR 0x8000 for -x, AND 0x7fff for |x|, OR

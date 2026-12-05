@@ -120,8 +120,11 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
          return nullptr;
       }
    }
-   if (!targets) {
-      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState without a colour target");
+   /* no colour target: a depth or stencil only pipeline (agx_metal_render's
+    * empty tile layout) */
+   if (!targets && d.depthAttachmentPixelFormat == Indium::PixelFormat::Invalid &&
+       d.stencilAttachmentPixelFormat == Indium::PixelFormat::Invalid) {
+      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState without any attachment");
       return nullptr;
    }
 
@@ -307,13 +310,6 @@ bool RenderCommandEncoder::init() {
       }
       _retained.push_back(colour);
    }
-   if (!width) {
-      INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder without a colour attachment");
-      return false;
-   }
-   pass.width = uint32_t(d.renderTargetWidth ? d.renderTargetWidth : width);
-   pass.height = uint32_t(d.renderTargetHeight ? d.renderTargetHeight : height);
-
    if (d.depthAttachment && d.depthAttachment->texture) {
       auto depth = std::dynamic_pointer_cast<Texture>(d.depthAttachment->texture);
       if (!depth || !agx_metal_image_has_depth(depth->image()) ||
@@ -330,6 +326,10 @@ bool RenderCommandEncoder::init() {
       pass.depth.load = d.depthAttachment->loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
       pass.depth.store = AGX_METAL_STORE;
       pass.depth.clear_depth = float(d.depthAttachment->clearDepth);
+      if (!width) {
+         width = depth->width();
+         height = depth->height();
+      }
       _retained.push_back(depth);
    }
 
@@ -348,8 +348,22 @@ bool RenderCommandEncoder::init() {
       pass.stencil.load = d.stencilAttachment->loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
       pass.stencil.store = AGX_METAL_STORE;
       pass.stencil.clear_stencil = uint8_t(d.stencilAttachment->clearStencil);
+      if (!width) {
+         width = stencil->width();
+         height = stencil->height();
+      }
       _retained.push_back(stencil);
    }
+
+   /* the render area: the attachments' size, colour first (Metal makes them
+    * equal); a pass without attachments takes renderTargetWidth/Height,
+    * which agx_metal_pass_begin refuses for now */
+   if (!width) {
+      INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder without attachments");
+      return false;
+   }
+   pass.width = uint32_t(d.renderTargetWidth ? d.renderTargetWidth : width);
+   pass.height = uint32_t(d.renderTargetHeight ? d.renderTargetHeight : height);
 
    /* Metal's defaults: the viewport is the whole target, no scissor */
    _viewport = Indium::Viewport {0, 0, double(pass.width), double(pass.height), 0, 1};
