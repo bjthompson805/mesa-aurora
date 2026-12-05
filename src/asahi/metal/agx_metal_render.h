@@ -286,6 +286,8 @@ struct agx_metal_command;
 bool agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
                         const char **why);
 void agx_metal_pass_abort(struct agx_metal_pass *pass);
+/* the draws recorded so far (a debugging aid) */
+unsigned agx_metal_pass_draw_count(const struct agx_metal_pass *pass);
 
 /* A libagx precompiled kernel (enum libagx_program) over exactly THREADS
  * global threads (the last workgroup partial, as hk launches them) with DATA as its

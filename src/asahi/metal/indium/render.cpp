@@ -180,6 +180,16 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
    }
    auto state = std::make_shared<RenderPipelineState>(device, vsFunction->compiled(), fsCompiled, pipeline);
    state->setInputPrimitiveTopology(d.inputPrimitiveTopology);
+   if (tracing()) {
+      char tag[64];
+      snprintf(tag, sizeof(tag), "%p", (void *)pipeline);
+      vsFunction->traceBitcode(std::string(tag) + "-vs");
+      if (fsFunction)
+         fsFunction->traceBitcode(std::string(tag) + "-fs");
+      log("trace: pipeline %p: rt0 fmt %u blend %d mask %#x", (void *)pipeline,
+          unsigned(desc.colour_formats[0]), int(desc.blend[0].enable),
+          unsigned(desc.blend[0].write_mask));
+   }
    return state;
 }
 
@@ -417,6 +427,30 @@ void RenderCommandEncoder::finish() {
       _commandBuffer->encoderEnded(this, nullptr);
       return;
    }
+   if (tracing()) {
+      char line[400];
+      int at = snprintf(line, sizeof(line), "trace: pass %p, %u draws, %u binds:", (void *)this,
+                        agx_metal_pass_draw_count(pass), _traceBinds);
+      const auto &d = _descriptor;
+      for (size_t i = 0; i < d.colorAttachments.size() && at < int(sizeof(line)); ++i) {
+         const auto &ca = d.colorAttachments[i];
+         if (!ca.texture)
+            continue;
+         at += snprintf(line + at, sizeof(line) - at, " c%zu %p fmt %zu %zux%zu load %d store %d"
+                        " clear (%.2f %.2f %.2f %.2f)", i, (void *)ca.texture.get(),
+                        size_t(ca.texture->pixelFormat()), ca.texture->width(),
+                        ca.texture->height(), int(ca.loadAction), int(ca.storeAction),
+                        ca.clearColor.red, ca.clearColor.green, ca.clearColor.blue,
+                        ca.clearColor.alpha);
+      }
+      if (d.depthAttachment && d.depthAttachment->texture && at < int(sizeof(line)))
+         snprintf(line + at, sizeof(line) - at, " depth fmt %zu",
+                  size_t(d.depthAttachment->texture->pixelFormat()));
+      log("%s", line);
+      if (!d.colorAttachments.empty() && d.colorAttachments[0].texture &&
+          d.colorAttachments[0].texture->pixelFormat() == Indium::PixelFormat::RGBA16Float)
+         traceSetFloatTarget(std::dynamic_pointer_cast<Texture>(d.colorAttachments[0].texture));
+   }
    if (!agx_metal_pass_end(pass, &stream->command, &why)) {
       log("ending a render pass failed: %s; its work is dropped", why);
       _commandBuffer->encoderEnded(this, nullptr);
@@ -582,6 +616,7 @@ void RenderCommandEncoder::sampleCounters(const std::shared_ptr<Indium::CounterS
 /* -- bindings --------------------------------------------------------------- */
 
 void RenderCommandEncoder::bindBuffer(Stage &stage, const std::shared_ptr<Indium::Buffer> &buffer, size_t offset, size_t index) {
+   _traceBinds++;
    if (index >= stage.buffers.size()) {
       log("setBuffer: index %zu is past the buffer slots", index);
       return;
@@ -607,6 +642,7 @@ void RenderCommandEncoder::bindBuffer(Stage &stage, const std::shared_ptr<Indium
 }
 
 void RenderCommandEncoder::bindBytes(Stage &stage, const void *bytes, size_t length, size_t index) {
+   _traceBinds++;
    if (index >= stage.buffers.size()) {
       log("setBytes: index %zu is past the buffer slots", index);
       return;
@@ -629,6 +665,7 @@ void RenderCommandEncoder::bindBytes(Stage &stage, const void *bytes, size_t len
 }
 
 void RenderCommandEncoder::bindTexture(Stage &stage, const std::shared_ptr<Indium::Texture> &texture, size_t index) {
+   _traceBinds++;
    if (index >= stage.textures.size()) {
       log("setTexture: index %zu is past the texture slots", index);
       return;
@@ -645,6 +682,7 @@ void RenderCommandEncoder::bindTexture(Stage &stage, const std::shared_ptr<Indiu
 }
 
 void RenderCommandEncoder::bindSampler(Stage &stage, const std::shared_ptr<Indium::SamplerState> &state, size_t index) {
+   _traceBinds++;
    if (index >= stage.samplers.size()) {
       log("setSamplerState: index %zu is past the sampler slots", index);
       return;
@@ -885,6 +923,46 @@ void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method, ui
       d.depth.enable = true;
       d.depth.write = false;
       d.depth.compare = unsigned(Indium::CompareFunction::Always);
+   }
+   if (tracing()) {
+      /* draws 3000-3039 of the process: after start-up, a few frames */
+      static std::atomic<unsigned> traced{0};
+      const unsigned n = traced++;
+      if (n >= 3000 && n < 3040) {
+         unsigned vbs = 0;
+         for (unsigned i = 0; i < AGX_METAL_MAX_VERTEX_BUFFERS; i++)
+            vbs += d.vertex_buffer[i] != 0;
+         log("trace: draw %u %s (pass %p, pipeline %p): prim %d verts %u+%u inst %u+%u index %u/%u base %d "
+             "indirect %d icb %d; viewport %.1f %.1f %.1f %.1f %.2f %.2f scissor %u %u %u %u; "
+             "cull %d ccw %d fill %d; %u vertex buffers; depth %d/%u/%u",
+             n, method, (void *)this, (void *)pipeline, int(d.primitive), d.vertex_start, d.vertex_count,
+             d.base_instance, d.instance_count, d.index_size, d.index_count, d.base_vertex,
+             d.indirect != 0, commands != 0, d.viewport[0], d.viewport[1], d.viewport[2],
+             d.viewport[3], d.viewport[4], d.viewport[5], d.scissor[0], d.scissor[1], d.scissor[2],
+             d.scissor[3], int(d.cull), int(d.front_ccw), int(d.wireframe), vbs,
+             int(d.depth.enable), d.depth.compare, int(d.depth.write));
+         char line[480];
+         int at = snprintf(line, sizeof(line), "trace: draw %u fragment:", n);
+         for (size_t i = 0; i < 4 && i < _fragment.textures.size(); i++) {
+            const auto &t = _fragment.textures[i];
+            traceWatch(t);
+            at += snprintf(line + at, sizeof(line) - at, " t%zu %p", i, (void *)t.get());
+            if (t)
+               at += snprintf(line + at, sizeof(line) - at, "(fmt %zu %zux%zu%s)",
+                              size_t(t->pixelFormat()), t->width(), t->height(),
+                              t->parentTexture() ? " view" : "");
+         }
+         for (size_t i = 0; i < 2 && i < _fragment.samplers.size(); i++)
+            at += snprintf(line + at, sizeof(line) - at, " s%zu %p", i,
+                           (void *)_fragment.samplers[i].get());
+         for (size_t i = 0; i < 3 && i < _fragment.buffers.size(); i++)
+            at += snprintf(line + at, sizeof(line) - at, " b%zu %p+%zu", i,
+                           (void *)_fragment.buffers[i].get(), _fragment.offsets[i]);
+         for (size_t i = 0; i < 3 && i < _vertex.buffers.size(); i++)
+            at += snprintf(line + at, sizeof(line) - at, " vb%zu %p+%zu", i,
+                           (void *)_vertex.buffers[i].get(), _vertex.offsets[i]);
+         log("%s", line);
+      }
    }
    const char *why = nullptr;
    if (commands) {

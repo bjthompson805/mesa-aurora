@@ -1303,6 +1303,12 @@ fail:
    return NULL;
 }
 
+unsigned
+agx_metal_pass_draw_count(const struct agx_metal_pass *pass)
+{
+   return pass->draws;
+}
+
 void
 agx_metal_pass_abort(struct agx_metal_pass *pass)
 {

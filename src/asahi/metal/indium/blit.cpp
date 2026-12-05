@@ -280,6 +280,10 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, si
                               size_t destinationLevel, Indium::Origin destinationOrigin) {
    const char *method = "copyFromTexture:toTexture:";
    auto src = texture(source, method), dst = texture(destination, method);
+   if (tracing())
+      log("trace: blit texture %p (fmt %zu) -> %p (fmt %zu), %zux%zu", (void *)source.get(),
+          source ? size_t(source->pixelFormat()) : 0, (void *)destination.get(),
+          destination ? size_t(destination->pixelFormat()) : 0, sourceSize.width, sourceSize.height);
    if (!src || !dst)
       return;
    if (!inside(*src, sourceSlice, sourceLevel, sourceOrigin, sourceSize, method) ||

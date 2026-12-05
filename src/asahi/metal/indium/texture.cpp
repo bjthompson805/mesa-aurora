@@ -519,6 +519,25 @@ size_t Texture::rows(size_t height) const {
    return (height + bh - 1) / bh;
 }
 
+std::string Texture::traceTexel(size_t x, size_t y) const {
+   unsigned bw, bh;
+   agx_metal_image_block(_image, &bw, &bh);
+   const size_t texel = agx_metal_image_texel_size(_image);
+   if (bw != 1 || bh != 1 || texel > 16 || x >= _descriptor.width || y >= _descriptor.height ||
+       agx_metal_image_samples(_image) > 1)
+      return "-";
+   uint8_t bytes[16] = {};
+   agx_metal_image_download(_image, _memory->map(), 0, 0, unsigned(x), unsigned(y), 1, 1, bytes,
+                            texel);
+   std::string out;
+   char hex[3];
+   for (size_t i = 0; i < texel; i++) {
+      snprintf(hex, sizeof(hex), "%02x", bytes[i]);
+      out += hex;
+   }
+   return out;
+}
+
 void Texture::replaceRegion(Indium::Region region, size_t mipmapLevel, const void *bytes, size_t bytesPerRow) {
    replaceRegion(region, mipmapLevel, 0, bytes, bytesPerRow, 0);
 }

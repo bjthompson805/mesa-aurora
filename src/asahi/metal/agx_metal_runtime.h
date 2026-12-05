@@ -115,6 +115,16 @@ struct agx_metal_shader *agx_metal_shader_compile(const void *bitcode, size_t si
                                                   char **why);
 void agx_metal_shader_free(struct agx_metal_shader *shader);
 
+/* A function's arguments as Metal's pipeline reflection lists them, one
+ * tab-separated line each (air_module_reflection: B/A buffer, T texture, S
+ * sampler, G threadgroup, M a buffer's struct member): malloc'd (free it),
+ * NULL when the module cannot be read. */
+char *agx_metal_function_reflection(const void *bitcode, size_t size);
+/* A function's [[stage_in]] attributes' [[attribute(n)]] into LOCATIONS (at
+ * most MAX): how many, -1 when the module cannot be read
+ * (air_module_stage_in) */
+int agx_metal_function_stage_in(const void *bitcode, size_t size, unsigned *locations, unsigned max);
+
 /* -- the argument table (agx_metal.h) ------------------------------------- */
 
 unsigned agx_metal_table_size(void);

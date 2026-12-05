@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace IndiumAgx;
@@ -958,11 +959,108 @@ std::shared_ptr<CompiledShader> Function::compiledFor(unsigned samples, std::str
    return variant.shader;
 }
 
+void Function::traceBitcode(const std::string &tag) const {
+   const void *bitcode = nullptr;
+   size_t size = 0;
+   _library->bitcode(_index, &bitcode, &size);
+   mkdir("/tmp/indium-trace", 0755);
+   const std::string path = "/tmp/indium-trace/" + tag + ".bc";
+   FILE *f = std::fopen(path.c_str(), "wb");
+   if (!f)
+      return;
+   std::fwrite(bitcode, 1, size, f);
+   std::fclose(f);
+   const auto names = _library->functionNames();
+   log("trace: %s is %s (%zu bytes)", tag.c_str(),
+       _index < names.size() ? names[_index].c_str() : "?", size);
+}
+
 std::shared_ptr<Indium::Device> Function::device() { return _device; }
 Indium::FunctionType Function::functionType() const { return _type; }
 
+/* The function's buffers, textures and samplers as the module's metadata
+ * declares them (agx_metal_function_reflection): what Metal's pipeline
+ * reflection lists, and what WoW binds, as it binds only the arguments the
+ * reflection names. A buffer carries its pointee's size and alignment and
+ * its struct's direct members. Threadgroup arguments, array lengths and
+ * whether an argument is used have no place in Indium::ArgumentInfo and are
+ * left out (my choice); vertex inputs come from the stage-in, not here. */
 const std::vector<Indium::ArgumentInfo> &Function::argumentInfo() const {
-   INDIUM_AGX_NOT_IMPLEMENTED("Function::argumentInfo (reflection)");
+   std::call_once(_argumentsOnce, [this] {
+      const void *bitcode = nullptr;
+      size_t size = 0;
+      _library->bitcode(_index, &bitcode, &size);
+      char *text = agx_metal_function_reflection(bitcode, size);
+      if (!text) {
+         log("argumentInfo: the module's reflection could not be read");
+         return;
+      }
+      Indium::ArgumentInfo *buffer = nullptr; /* the last buffer, for its members */
+      for (char *line = text; line && *line;) {
+         char *end = std::strchr(line, '\n');
+         if (end)
+            *end = 0;
+         std::vector<std::string> f;
+         for (char *p = line;;) {
+            char *tab = std::strchr(p, '\t');
+            f.emplace_back(p, tab ? size_t(tab - p) : std::strlen(p));
+            if (!tab)
+               break;
+            p = tab + 1;
+         }
+         auto num = [&](size_t i) -> size_t {
+            return i < f.size() ? size_t(std::strtoull(f[i].c_str(), nullptr, 10)) : 0;
+         };
+         auto str = [&](size_t i) -> std::string { return i < f.size() ? f[i] : std::string(); };
+         if ((f[0] == "B" || f[0] == "A") && f.size() >= 10) {
+            Indium::ArgumentInfo a;
+            a.kind = Indium::ArgumentKind::Buffer;
+            a.index = num(1);
+            a.arrayLength = std::max<size_t>(num(2), 1);
+            a.size = num(5);
+            a.alignment = num(6);
+            a.name = str(8);
+            a.typeName = str(9);
+            _arguments.push_back(std::move(a));
+            buffer = &_arguments.back();
+         } else if (f[0] == "M" && buffer && num(1) == 0 && f.size() >= 9) {
+            buffer->members.push_back(Indium::ArgumentMemberInfo {num(2), str(8), str(7)});
+         } else if (f[0] == "T" && f.size() >= 7) {
+            Indium::ArgumentInfo a;
+            a.kind = Indium::ArgumentKind::Texture;
+            a.index = num(1);
+            a.arrayLength = std::max<size_t>(num(2), 1);
+            a.name = str(5);
+            a.typeName = str(6);
+            _arguments.push_back(std::move(a));
+            buffer = nullptr;
+         } else if (f[0] == "S" && f.size() >= 5) {
+            Indium::ArgumentInfo a;
+            a.kind = Indium::ArgumentKind::Sampler;
+            a.index = num(1);
+            a.arrayLength = std::max<size_t>(num(2), 1);
+            a.name = str(4);
+            a.typeName = "sampler";
+            _arguments.push_back(std::move(a));
+            buffer = nullptr;
+         } else if (f[0] != "M") {
+            buffer = nullptr;
+         }
+         line = end ? end + 1 : nullptr;
+      }
+      std::free(text);
+      /* the [[stage_in]] attributes, as vertex inputs (index: the
+       * attribute), which the reflection's caller maps through the
+       * pipeline's vertex descriptor to the buffers it binds */
+      unsigned locations[64];
+      const int inputs = agx_metal_function_stage_in(bitcode, size, locations, 64);
+      for (int i = 0; i < inputs && i < 64; i++) {
+         Indium::ArgumentInfo a;
+         a.kind = Indium::ArgumentKind::VertexInput;
+         a.index = locations[i];
+         _arguments.push_back(std::move(a));
+      }
+   });
    return _arguments;
 }
 

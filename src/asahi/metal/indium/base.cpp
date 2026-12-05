@@ -13,6 +13,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 
 /* -- the abstract classes ------------------------------------------------- */
 
@@ -66,6 +67,50 @@ void IndiumAgx::log(const char *format, ...) {
    vsnprintf(message, sizeof(message), format, args);
    va_end(args);
    std::fprintf(stderr, "indium-agx: %s\n", message);
+}
+
+/* INDIUM_AGX_TRACE=1: a line for every render pass, blit and present (a
+ * debugging aid, my design) */
+bool IndiumAgx::tracing() {
+   static const bool on = [] {
+      const char *e = std::getenv("INDIUM_AGX_TRACE");
+      return e && *e == '1';
+   }();
+   return on;
+}
+
+namespace {
+   std::mutex traceMutex;
+   std::shared_ptr<IndiumAgx::Texture> traceFloat;
+}
+
+std::shared_ptr<IndiumAgx::Texture> IndiumAgx::traceFloatTarget() {
+   std::lock_guard<std::mutex> lock(traceMutex);
+   return traceFloat;
+}
+
+void IndiumAgx::traceSetFloatTarget(std::shared_ptr<Texture> texture) {
+   std::lock_guard<std::mutex> lock(traceMutex);
+   traceFloat = std::move(texture);
+}
+
+namespace {
+   std::vector<std::shared_ptr<IndiumAgx::Texture>> traceWatched;
+}
+
+void IndiumAgx::traceWatch(std::shared_ptr<Texture> texture) {
+   std::lock_guard<std::mutex> lock(traceMutex);
+   if (!texture || traceWatched.size() >= 8)
+      return;
+   for (const auto &t : traceWatched)
+      if (t == texture)
+         return;
+   traceWatched.push_back(std::move(texture));
+}
+
+std::vector<std::shared_ptr<IndiumAgx::Texture>> IndiumAgx::traceWatchedTextures() {
+   std::lock_guard<std::mutex> lock(traceMutex);
+   return traceWatched;
 }
 
 /* -- init and the device -------------------------------------------------- */

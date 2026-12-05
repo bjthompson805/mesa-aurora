@@ -644,6 +644,32 @@ void KitDrawable::present() {
       return;
    auto layer = _layer.lock();
    const bool shown = layer && layer->present(_image);
+   if (tracing()) {
+      log("trace: present drawable texture %p: %s", (void *)_texture.get(),
+          shown ? "shown" : "not shown");
+      /* every 120th: a few texels of the drawable and of the last float
+       * colour target rendered (render.cpp traceFloatTarget) */
+      static std::atomic<unsigned> presents{0};
+      if (_texture && presents++ % 120 == 0) {
+         const size_t w = _texture->width(), h = _texture->height();
+         log("trace: drawable texels centre %s quarter %s corner %s",
+             _texture->traceTexel(w / 2, h / 2).c_str(), _texture->traceTexel(w / 4, h / 4).c_str(),
+             _texture->traceTexel(8, 8).c_str());
+         for (const auto &t : traceWatchedTextures()) {
+            const size_t tw = t->width(), th = t->height();
+            log("trace: watched %p fmt %zu %zux%zu texels centre %s quarter %s 3/4 %s corner %s",
+                (void *)t.get(), size_t(t->pixelFormat()), tw, th,
+                t->traceTexel(tw / 2, th / 2).c_str(), t->traceTexel(tw / 4, th / 4).c_str(),
+                t->traceTexel(tw * 3 / 4, th * 3 / 4).c_str(), t->traceTexel(0, 0).c_str());
+         }
+         if (auto f = traceFloatTarget()) {
+            const size_t fw = f->width(), fh = f->height();
+            log("trace: float target %p texels centre %s quarter %s corner %s", (void *)f.get(),
+                f->traceTexel(fw / 2, fh / 2).c_str(), f->traceTexel(fw / 4, fh / 4).c_str(),
+                f->traceTexel(8, 8).c_str());
+         }
+      }
+   }
    if (_callback) {
       auto callback = std::move(_callback);
       _callback = nullptr;

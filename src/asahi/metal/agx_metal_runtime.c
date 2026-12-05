@@ -229,6 +229,28 @@ agx_metal_library_bitcode(const struct agx_metal_library *lib, unsigned i,
    *size = lib->lib.functions[i].bitcode_size;
 }
 
+char *
+agx_metal_function_reflection(const void *bitcode, size_t size)
+{
+   void *ctx = ralloc_context(NULL);
+   const char *text = NULL, *error = NULL;
+   char *out = NULL;
+   if (ctx && air_module_reflection(ctx, bitcode, size, &text, &error) >= 0 && text)
+      out = strdup(text);
+   ralloc_free(ctx);
+   return out;
+}
+
+int
+agx_metal_function_stage_in(const void *bitcode, size_t size, unsigned *locations, unsigned max)
+{
+   void *ctx = ralloc_context(NULL);
+   const char **types = ctx && max ? ralloc_array(ctx, const char *, max) : NULL;
+   const int n = ctx ? air_module_stage_in(ctx, bitcode, size, locations, types, max) : -1;
+   ralloc_free(ctx);
+   return n;
+}
+
 static enum agx_metal_stage
 metal_stage(unsigned stage)
 {

@@ -48,6 +48,16 @@
 namespace IndiumAgx {
    /* "indium-agx: " and the message, on stderr */
    void log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+   /* whether INDIUM_AGX_TRACE=1 asks for a line per pass, blit and present */
+   bool tracing();
+   class Texture;
+   /* tracing: the last RGBA16Float colour target a render pass used */
+   std::shared_ptr<Texture> traceFloatTarget();
+   void traceSetFloatTarget(std::shared_ptr<Texture> texture);
+   /* tracing: up to 8 textures traced draws sampled, whose texels the
+    * present trace prints */
+   void traceWatch(std::shared_ptr<Texture> texture);
+   std::vector<std::shared_ptr<Texture>> traceWatchedTextures();
 
    inline Indium::StorageMode storageModeOf(Indium::ResourceOptions options) {
       return static_cast<Indium::StorageMode>((static_cast<size_t>(options) >> 4) & 0xf);
@@ -305,6 +315,9 @@ namespace IndiumAgx {
       uint64_t va() const { return _memory->va(); }
       unsigned firstLevel() const { return agx_metal_image_first_level(_image); }
       unsigned firstLayer() const { return agx_metal_image_first_layer(_image); }
+      /* tracing: the bytes of texel (X, Y) of level 0, layer 0 as hex,
+       * whatever the storage mode (the memory is mapped) */
+      std::string traceTexel(size_t x, size_t y) const;
       /* a new dma-buf fd of its memory (createTexture shareable), or -1 */
       int exportFd() const { return _memory->exportFd(); }
 
@@ -498,6 +511,8 @@ namespace IndiumAgx {
 
       const std::shared_ptr<CompiledShader> &compiled() const { return _compiled; }
       const std::string &compileError() const { return _error; }
+      /* tracing: the AIR module written to /tmp/indium-trace/TAG.bc */
+      void traceBitcode(const std::string &tag) const;
       /* the function compiled for a raster sample count (a fragment
        * function's code depends on it, agx_metal_compile); null with *error */
       std::shared_ptr<CompiledShader> compiledFor(unsigned samples, std::string *error);
@@ -510,7 +525,9 @@ namespace IndiumAgx {
       Indium::FunctionType _type;
       std::shared_ptr<CompiledShader> _compiled;
       std::string _error;
-      std::vector<Indium::ArgumentInfo> _arguments;
+      /* the reflection, read from the module on first use */
+      mutable std::once_flag _argumentsOnce;
+      mutable std::vector<Indium::ArgumentInfo> _arguments;
       std::vector<Indium::FunctionConstantInfo> _constants;
    };
 
@@ -1031,5 +1048,7 @@ namespace IndiumAgx {
       uint32_t _visibilitySlot = 0;
       std::vector<uint32_t> _visibilitySlots;
       bool zeroVisibilitySlots();
+      /* tracing: the binding calls the encoder took */
+      unsigned _traceBinds = 0;
    };
 };
