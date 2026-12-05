@@ -79,6 +79,46 @@ pipe_format_of(unsigned mtl)
    case 53:  return PIPE_FORMAT_R32_UINT;           /* R32Uint */
    case 54:  return PIPE_FORMAT_R32_SINT;           /* R32Sint */
    case 123: return PIPE_FORMAT_R32G32B32A32_UINT;  /* RGBA32Uint */
+   /* the packed formats, as MoltenVK pairs them with Vulkan's
+    * (MVKPixelFormats.mm addVkFormatDesc), through vk_format.c */
+   case 40:  return PIPE_FORMAT_B5G6R5_UNORM;       /* B5G6R5Unorm: R5G6B5_UNORM_PACK16 */
+   case 41:  return PIPE_FORMAT_A1B5G5R5_UNORM;     /* A1BGR5Unorm: R5G5B5A1_UNORM_PACK16 */
+   case 42:  return PIPE_FORMAT_A4B4G4R4_UNORM;     /* ABGR4Unorm: R4G4B4A4_UNORM_PACK16 */
+   case 43:  return PIPE_FORMAT_B5G5R5A1_UNORM;     /* BGR5A1Unorm: A1R5G5B5_UNORM_PACK16 */
+   case 90:  return PIPE_FORMAT_R10G10B10A2_UNORM;  /* RGB10A2Unorm: A2B10G10R10_UNORM_PACK32 */
+   case 91:  return PIPE_FORMAT_R10G10B10A2_UINT;   /* RGB10A2Uint: A2B10G10R10_UINT_PACK32 */
+   case 92:  return PIPE_FORMAT_R11G11B10_FLOAT;    /* RG11B10Float: B10G11R11_UFLOAT_PACK32 */
+   case 93:  return PIPE_FORMAT_R9G9B9E5_FLOAT;     /* RGB9E5Float: E5B9G9R9_UFLOAT_PACK32 */
+   case 94:  return PIPE_FORMAT_B10G10R10A2_UNORM;  /* BGR10A2Unorm: A2R10G10B10_UNORM_PACK32 */
+   /* the other per-channel formats (MTLPixelFormat.h:14-64): channels in
+    * memory order, as the Vulkan formats of the same names */
+   case 1:   return PIPE_FORMAT_A8_UNORM;           /* A8Unorm */
+   case 11:  return PIPE_FORMAT_R8_SRGB;            /* R8Unorm_sRGB */
+   case 12:  return PIPE_FORMAT_R8_SNORM;           /* R8Snorm */
+   case 13:  return PIPE_FORMAT_R8_UINT;            /* R8Uint */
+   case 14:  return PIPE_FORMAT_R8_SINT;            /* R8Sint */
+   case 20:  return PIPE_FORMAT_R16_UNORM;          /* R16Unorm */
+   case 22:  return PIPE_FORMAT_R16_SNORM;          /* R16Snorm */
+   case 23:  return PIPE_FORMAT_R16_UINT;           /* R16Uint */
+   case 24:  return PIPE_FORMAT_R16_SINT;           /* R16Sint */
+   case 31:  return PIPE_FORMAT_R8G8_SRGB;          /* RG8Unorm_sRGB */
+   case 32:  return PIPE_FORMAT_R8G8_SNORM;         /* RG8Snorm */
+   case 33:  return PIPE_FORMAT_R8G8_UINT;          /* RG8Uint */
+   case 34:  return PIPE_FORMAT_R8G8_SINT;          /* RG8Sint */
+   case 60:  return PIPE_FORMAT_R16G16_UNORM;       /* RG16Unorm */
+   case 62:  return PIPE_FORMAT_R16G16_SNORM;       /* RG16Snorm */
+   case 63:  return PIPE_FORMAT_R16G16_UINT;        /* RG16Uint */
+   case 64:  return PIPE_FORMAT_R16G16_SINT;        /* RG16Sint */
+   case 72:  return PIPE_FORMAT_R8G8B8A8_SNORM;     /* RGBA8Snorm */
+   case 73:  return PIPE_FORMAT_R8G8B8A8_UINT;      /* RGBA8Uint */
+   case 74:  return PIPE_FORMAT_R8G8B8A8_SINT;      /* RGBA8Sint */
+   case 103: return PIPE_FORMAT_R32G32_UINT;        /* RG32Uint */
+   case 104: return PIPE_FORMAT_R32G32_SINT;        /* RG32Sint */
+   case 110: return PIPE_FORMAT_R16G16B16A16_UNORM; /* RGBA16Unorm */
+   case 112: return PIPE_FORMAT_R16G16B16A16_SNORM; /* RGBA16Snorm */
+   case 113: return PIPE_FORMAT_R16G16B16A16_UINT;  /* RGBA16Uint */
+   case 114: return PIPE_FORMAT_R16G16B16A16_SINT;  /* RGBA16Sint */
+   case 124: return PIPE_FORMAT_R32G32B32A32_SINT;  /* RGBA32Sint */
    /* Depth32Float (SDK MTLPixelFormat.h:143): VK_FORMAT_D32_SFLOAT's
     * Z32_FLOAT, as hk lays out a depth image (hk_image.c:1620-1647) */
    case 252: return PIPE_FORMAT_Z32_FLOAT;
@@ -88,6 +128,22 @@ pipe_format_of(unsigned mtl)
     * which hk splits into a Z32_FLOAT plane and an S8_UINT one (hk_image.c
     * 455-460); this is the depth plane's, the stencil plane is added */
    case 260: return PIPE_FORMAT_Z32_FLOAT;
+   /* the block-compressed formats (MTLPixelFormat.h:66-79), as the Vulkan
+    * BC formats of the same blocks (vk_format.c:196-211) */
+   case 130: return PIPE_FORMAT_DXT1_RGBA;          /* BC1_RGBA */
+   case 131: return PIPE_FORMAT_DXT1_SRGBA;         /* BC1_RGBA_sRGB */
+   case 132: return PIPE_FORMAT_DXT3_RGBA;          /* BC2_RGBA */
+   case 133: return PIPE_FORMAT_DXT3_SRGBA;         /* BC2_RGBA_sRGB */
+   case 134: return PIPE_FORMAT_DXT5_RGBA;          /* BC3_RGBA */
+   case 135: return PIPE_FORMAT_DXT5_SRGBA;         /* BC3_RGBA_sRGB */
+   case 140: return PIPE_FORMAT_RGTC1_UNORM;        /* BC4_RUnorm */
+   case 141: return PIPE_FORMAT_RGTC1_SNORM;        /* BC4_RSnorm */
+   case 142: return PIPE_FORMAT_RGTC2_UNORM;        /* BC5_RGUnorm */
+   case 143: return PIPE_FORMAT_RGTC2_SNORM;        /* BC5_RGSnorm */
+   case 150: return PIPE_FORMAT_BPTC_RGB_FLOAT;     /* BC6H_RGBFloat */
+   case 151: return PIPE_FORMAT_BPTC_RGB_UFLOAT;    /* BC6H_RGBUfloat */
+   case 152: return PIPE_FORMAT_BPTC_RGBA_UNORM;    /* BC7_RGBAUnorm */
+   case 153: return PIPE_FORMAT_BPTC_SRGBA;         /* BC7_RGBAUnorm_sRGB */
    default:  return PIPE_FORMAT_NONE;
    }
 }
@@ -299,6 +355,13 @@ agx_metal_image_texel_size(const struct agx_metal_image *image)
    return util_format_get_blocksize(image->format);
 }
 
+void
+agx_metal_image_block(const struct agx_metal_image *image, unsigned *width, unsigned *height)
+{
+   *width = util_format_get_blockwidth(image->format);
+   *height = util_format_get_blockheight(image->format);
+}
+
 enum agx_metal_image_type
 agx_metal_image_type(const struct agx_metal_image *image)
 {
@@ -420,9 +483,8 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool s
 }
 
 /* hk_image_view.c pack_pbe (447-755) for HK_DESC_USAGE_STORAGE on a view of
- * the whole image: one sample, uncompressed, GPU tiled, level 0. A layered
- * store is described as 3D on the M5 (514-524), which the caller does not
- * ask for yet (indium refuses writable arrays). */
+ * the whole image: one sample, uncompressed, GPU tiled, level 0; layered and
+ * 3D images as 3D (514-524). */
 bool
 agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
                     uint64_t *atomic_sw)
@@ -430,9 +492,19 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
    const unsigned generation = agx_chip_descriptor_generation(CHIP);
    const struct ail_layout *layout = &image->layout;
    *atomic_sw = 0;
+   /* every type but multisample, whose stores hk addresses as a buffer
+    * (591-610) with shader arithmetic not done here */
    if (!hk_native_pbe_hardware_supported(generation) ||  /* 457-460 */
-       image->type != AGX_METAL_IMAGE_2D)
+       image->type == AGX_METAL_IMAGE_2D_MULTISAMPLE)
       return false;
+   /* the layers: a 3D image's depth, an array's (a cube's faces) layers
+    * (hk_image_view.c pack_pbe, `layers`). The M5 (G17G) stores a layered
+    * image as 3D with the layer in z (layers_as_3d, 514-524) and a 3D one
+    * natively; one layer is 2D (1D as 2D, translate_image_view_type). At
+    * level 0 hk's depth scaling (649-654) and its store window (more than
+    * HK_M5_STORE_MAX_SLICES slices) do not arise: at most 2048 layers. */
+   const unsigned layers = image->type == AGX_METAL_IMAGE_2D || image->type == AGX_METAL_IMAGE_1D
+                              ? 1 : layout->depth_px;
 
    /* hk_padded_image_format and hk_scaled_texture_format leave these
     * formats as they are (471-476) */
@@ -440,7 +512,9 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
    const struct util_format_description *desc = util_format_description(p_format);
 
    struct AGX_PBE cfg = {AGX_PBE_header};
-   cfg.dimension = AGX_TEXTURE_DIMENSION_2D;                 /* 510-512 */
+   cfg.dimension = image->type == AGX_METAL_IMAGE_2D || image->type == AGX_METAL_IMAGE_1D
+                      ? AGX_TEXTURE_DIMENSION_2D
+                      : AGX_TEXTURE_DIMENSION_3D;            /* 510-524 */
    cfg.layout = agx_translate_layout(layout->tiling);        /* 570 */
    cfg.channels = ail_pixel_format[p_format].channels;       /* 571 */
    cfg.type = ail_pixel_format[p_format].type;               /* 572 */
@@ -460,7 +534,7 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
    cfg.width = layout->width_px;                             /* 640-642 */
    cfg.height = layout->height_px;
    cfg.level = 0;
-   cfg.layers = 1;                                           /* 656 */
+   cfg.layers = layers;                                      /* 656 */
    cfg.levels = image->levels;                               /* 665 */
    cfg.page_aligned_layers = layout->page_aligned_layers;    /* 678 */
 
@@ -498,13 +572,17 @@ agx_metal_image_upload(const struct agx_metal_image *image, void *map, unsigned 
                        const void *src, size_t pitch)
 {
    const struct ail_layout *layout = &image->layout;
-   const unsigned blocksize_B = util_format_get_blocksize(layout->format);
+   const enum pipe_format format = layout->format;
+   const unsigned blocksize_B = util_format_get_blocksize(format);
    char *dst = (char *)map + ail_get_layer_level_B(layout, layer, level);
    if (!ail_is_level_twiddled_uncompressed(layout, level)) {
+      /* rows of blocks (ail_tile converts its pixels itself) */
       const uint32_t dst_pitch = ail_get_linear_stride_B(layout, level);
-      for (unsigned row = 0; row < h; row++) {
-         memcpy(dst + dst_pitch * (row + y) + x * blocksize_B,
-                (const char *)src + pitch * row, w * blocksize_B);
+      const unsigned bx = util_format_get_nblocksx(format, x), by = util_format_get_nblocksy(format, y);
+      const unsigned bw = util_format_get_nblocksx(format, w), bh = util_format_get_nblocksy(format, h);
+      for (unsigned row = 0; row < bh; row++) {
+         memcpy(dst + dst_pitch * (row + by) + bx * blocksize_B,
+                (const char *)src + pitch * row, bw * blocksize_B);
       }
    } else {
       ail_tile(dst, (void *)src, layout, level, pitch, x, y, w, h);
@@ -518,13 +596,16 @@ agx_metal_image_download(const struct agx_metal_image *image, const void *map,
                          unsigned w, unsigned h, void *dst, size_t pitch)
 {
    const struct ail_layout *layout = &image->layout;
-   const unsigned blocksize_B = util_format_get_blocksize(layout->format);
+   const enum pipe_format format = layout->format;
+   const unsigned blocksize_B = util_format_get_blocksize(format);
    const char *src = (const char *)map + ail_get_layer_level_B(layout, layer, level);
    if (!ail_is_level_twiddled_uncompressed(layout, level)) {
       const uint32_t src_pitch = ail_get_linear_stride_B(layout, level);
-      for (unsigned row = 0; row < h; row++) {
+      const unsigned bx = util_format_get_nblocksx(format, x), by = util_format_get_nblocksy(format, y);
+      const unsigned bw = util_format_get_nblocksx(format, w), bh = util_format_get_nblocksy(format, h);
+      for (unsigned row = 0; row < bh; row++) {
          memcpy((char *)dst + pitch * row,
-                src + src_pitch * (row + y) + x * blocksize_B, w * blocksize_B);
+                src + src_pitch * (row + by) + bx * blocksize_B, bw * blocksize_B);
       }
    } else {
       ail_detile((void *)src, dst, layout, level, pitch, x, y, w, h);

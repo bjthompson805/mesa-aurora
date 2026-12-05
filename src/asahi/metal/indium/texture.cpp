@@ -135,7 +135,9 @@ void Device::releaseSampler(uint32_t index) {
 namespace {
    bool isSrgb(Indium::PixelFormat format) {
       return format == Indium::PixelFormat::RGBA8Unorm_sRGB ||
-             format == Indium::PixelFormat::BGRA8Unorm_sRGB;
+             format == Indium::PixelFormat::BGRA8Unorm_sRGB ||
+             format == Indium::PixelFormat::R8Unorm_sRGB ||
+             format == Indium::PixelFormat::RG8Unorm_sRGB;
    }
 
    /* "not handled" once per pixel format */
@@ -184,12 +186,11 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
    }
    const bool writable = (static_cast<size_t>(descriptor.usage) &
                           static_cast<size_t>(Indium::TextureUsage::ShaderWrite)) != 0;
-   if (writable && type != AGX_METAL_IMAGE_2D && type != AGX_METAL_IMAGE_1D) {
-      /* the M5 stores to a layered image as 3D (hk_image_view.c:514-524) and
-       * to a multisample one through buffer addressing (591-600), not
-       * exercised here yet: refused until they are (my choice) */
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (layered, 3D or multisample with ShaderWrite)");
-      log("newTexture: texture type %d with ShaderWrite", int(descriptor.textureType));
+   if (writable && type == AGX_METAL_IMAGE_2D_MULTISAMPLE) {
+      /* the M5 stores to a multisample image through buffer addressing
+       * (hk_image_view.c:591-610) with shader arithmetic not done here:
+       * refused until it is (my choice) */
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (multisample with ShaderWrite)");
       return nullptr;
    }
    if (writable && isSrgb(descriptor.pixelFormat)) {
@@ -227,6 +228,15 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
              descriptor.arrayLength, descriptor.mipmapLevelCount, why);
       else
          refuseFormat(descriptor.pixelFormat, why);
+      return nullptr;
+   }
+   unsigned bw, bh;
+   agx_metal_image_block(image, &bw, &bh);
+   if (writable && (bw > 1 || bh > 1)) {
+      /* shader stores write texels, which a block-compressed format has
+       * none of (hk gives such formats no storage feature either) */
+      agx_metal_image_free(image);
+      refuseFormat(descriptor.pixelFormat, "ShaderWrite of a block-compressed format");
       return nullptr;
    }
    return image;
@@ -396,15 +406,37 @@ void Texture::checkCopy(const char *method, const Indium::Region &region, size_t
        region.origin.x > levelWidth || region.size.width > levelWidth - region.origin.x ||
        region.origin.y > levelHeight || region.size.height > levelHeight - region.origin.y)
       throw std::runtime_error("Invalid region for " + name);
+   /* a block-compressed format: whole blocks, a region starting on a block
+    * and ending on one or at the level's edge; rows are rows of blocks */
+   unsigned bw, bh;
+   agx_metal_image_block(_image, &bw, &bh);
+   if (region.origin.x % bw || region.origin.y % bh ||
+       (region.size.width % bw && region.origin.x + region.size.width != levelWidth) ||
+       (region.size.height % bh && region.origin.y + region.size.height != levelHeight))
+      throw std::runtime_error("Invalid region for " + name + ": not whole blocks of the format");
    const size_t texel = agx_metal_image_texel_size(_image);
-   if (bytesPerRow < region.size.width * texel && region.size.height > 1)
+   if (bytesPerRow < rowBytes(region.size.width) && rows(region.size.height) > 1)
       throw std::runtime_error("Invalid bytesPerRow for " + name + ": shorter than a row of the region");
    if (reading && bytesPerRow % texel != 0)
       throw std::runtime_error("Invalid bytesPerRow for getBytes: not a whole number of texels");
    if (reading && bytesPerImage != 0 && bytesPerRow != 0 && bytesPerImage % bytesPerRow != 0)
       throw std::runtime_error("Invalid bytesPerImage for getBytes: not a whole number of rows");
-   if (region.size.depth > 1 && bytesPerImage < region.size.height * bytesPerRow)
+   if (region.size.depth > 1 && bytesPerImage < rows(region.size.height) * bytesPerRow)
       throw std::runtime_error("Invalid bytesPerImage for " + name + ": shorter than an image of the region");
+}
+
+/* the bytes of a row of WIDTH texels, and the rows of HEIGHT texels: in
+ * blocks for a block-compressed format */
+size_t Texture::rowBytes(size_t width) const {
+   unsigned bw, bh;
+   agx_metal_image_block(_image, &bw, &bh);
+   return (width + bw - 1) / bw * agx_metal_image_texel_size(_image);
+}
+
+size_t Texture::rows(size_t height) const {
+   unsigned bw, bh;
+   agx_metal_image_block(_image, &bw, &bh);
+   return (height + bh - 1) / bh;
 }
 
 void Texture::replaceRegion(Indium::Region region, size_t mipmapLevel, const void *bytes, size_t bytesPerRow) {
@@ -417,8 +449,7 @@ void Texture::replaceRegion(Indium::Region region, size_t mipmapLevel, size_t sl
    if (!region.size.width || !region.size.height || !region.size.depth)
       return;
    /* one row: its pitch does not matter */
-   const size_t pitch = region.size.height > 1 ? bytesPerRow
-                                               : region.size.width * agx_metal_image_texel_size(_image);
+   const size_t pitch = rows(region.size.height) > 1 ? bytesPerRow : rowBytes(region.size.width);
    /* a 3D texture's depth planes are layers (slice 0, checkCopy) */
    for (size_t z = 0; z < region.size.depth; z++)
       agx_metal_image_upload(_image, _memory->map(), unsigned(mipmapLevel),
@@ -437,8 +468,7 @@ void Texture::getBytes(Indium::Region region, size_t mipmapLevel, size_t slice, 
    checkCopy("getBytes", region, mipmapLevel, slice, bytesPerRow, bytesPerImage, true);
    if (!region.size.width || !region.size.height || !region.size.depth)
       return;
-   const size_t pitch = region.size.height > 1 ? bytesPerRow
-                                               : region.size.width * agx_metal_image_texel_size(_image);
+   const size_t pitch = rows(region.size.height) > 1 ? bytesPerRow : rowBytes(region.size.width);
    for (size_t z = 0; z < region.size.depth; z++)
       agx_metal_image_download(_image, _memory->map(), unsigned(mipmapLevel),
                                unsigned(slice + region.origin.z + z), unsigned(region.origin.x),

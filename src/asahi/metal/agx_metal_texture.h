@@ -95,8 +95,10 @@ void agx_metal_image_free(struct agx_metal_image *image);
 /* the memory it takes, and the alignment of its start */
 uint64_t agx_metal_image_size(const struct agx_metal_image *image);
 unsigned agx_metal_image_alignment(void);
-/* bytes per texel */
+/* bytes per texel, or per block of a block-compressed format */
 unsigned agx_metal_image_texel_size(const struct agx_metal_image *image);
+/* the format's block in texels (1 x 1 for an uncompressed format) */
+void agx_metal_image_block(const struct agx_metal_image *image, unsigned *width, unsigned *height);
 
 /* The image at VA, sampled or read (all levels and layers), and written
  * (from level 0, all layers), as native descriptors. The PBE comes with the

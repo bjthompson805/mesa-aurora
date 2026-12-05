@@ -300,6 +300,8 @@ namespace IndiumAgx {
 
    private:
       /* the rows of REGION at LEVEL and SLICE, checked; throws */
+      size_t rowBytes(size_t width) const;
+      size_t rows(size_t height) const;
       void checkCopy(const char *method, const Indium::Region &region, size_t level, size_t slice,
                      size_t bytesPerRow, size_t bytesPerImage, bool reading) const;
 
