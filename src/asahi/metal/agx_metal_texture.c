@@ -52,6 +52,9 @@ struct agx_metal_image {
     * cube's faces; a 3D image's depth for a 3D view) */
    unsigned first_level, levels;
    unsigned first_layer, layers;
+   /* where plane 0 of what this describes starts in the memory: 0, or a
+    * stencil view's plane (Depth32Float_Stencil8's stencil plane) */
+   uint64_t plane_offset_B;
    uint8_t swizzle[4]; /* pipe_swizzle */
    /* plane 0: the colour, depth or (Stencil8) stencil plane */
    struct ail_layout layout;
@@ -194,7 +197,7 @@ agx_metal_image_stencil_layout(const struct agx_metal_image *image, uint64_t *of
       return &image->stencil_layout;
    }
    if (image->format == PIPE_FORMAT_S8_UINT) {
-      *offset_B = 0;
+      *offset_B = image->plane_offset_B; /* a stencil view's plane */
       return &image->layout;
    }
    return NULL;
@@ -359,10 +362,25 @@ view_type_compatible(enum agx_metal_image_type from, enum agx_metal_image_type t
 }
 
 struct agx_metal_image *
-agx_metal_image_view_create(const struct agx_metal_image *parent,
+agx_metal_image_view_create(const struct agx_metal_image *image,
                             const struct agx_metal_view_info *info, const char **why)
 {
-   const enum pipe_format format = pipe_format_of(info->pixel_format);
+   /* X32_Stencil8 (MTLPixelFormat.h:147) views Depth32Float_Stencil8's
+    * stencil plane: the view describes that plane, an S8_UINT image of its
+    * own layout at its offset, as hk views one plane of a depth/stencil
+    * image (hk_image_view.c, view->planes[].image_plane) */
+   struct agx_metal_image stencil_plane;
+   const struct agx_metal_image *parent = image;
+   enum pipe_format format = pipe_format_of(info->pixel_format);
+   if (info->pixel_format == 261 && image->has_stencil_plane) {
+      stencil_plane = *image;
+      stencil_plane.format = PIPE_FORMAT_S8_UINT;
+      stencil_plane.layout = image->stencil_layout;
+      stencil_plane.has_stencil_plane = false;
+      stencil_plane.plane_offset_B = image->stencil_offset_B;
+      parent = &stencil_plane;
+      format = PIPE_FORMAT_S8_UINT;
+   }
    const enum agx_metal_image_type type = info->type;
    if (format == PIPE_FORMAT_NONE || !ail_is_valid_pixel_format(format)) {
       *why = "view pixel format not handled";
@@ -569,10 +587,19 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool s
       break;
    }
 
-   /* the format's swizzle composed with the texture's (269-274, 317) */
-   const uint8_t format_swizzle[4] = {
+   /* the format's swizzle composed with the texture's (269-274, 317); a
+    * depth or stencil value in the first channel, then 0, 0, 1 (289-294:
+    * hk's R001 for depth/stencil formats, Mesa's table differing) */
+   uint8_t format_swizzle[4] = {
       desc->swizzle[0], desc->swizzle[1], desc->swizzle[2], desc->swizzle[3],
    };
+   if (util_format_is_depth_or_stencil(p_format)) {
+      format_swizzle[0] = PIPE_SWIZZLE_X;
+      format_swizzle[1] = PIPE_SWIZZLE_0;
+      format_swizzle[2] = PIPE_SWIZZLE_0;
+      format_swizzle[3] = PIPE_SWIZZLE_1;
+   }
+   va += image->plane_offset_B; /* a stencil view's plane */
    uint8_t out_swizzle[4];
    util_format_compose_swizzles(format_swizzle, image->swizzle, out_swizzle);
 
@@ -659,7 +686,8 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
       else if (desc->swizzle[i] == 3)
          cfg.swizzle_a = i;
    }
-   cfg.buffer = va + ail_get_layer_offset_B(layout, image->first_layer); /* 588, 639 */
+   cfg.buffer = va + image->plane_offset_B +
+                ail_get_layer_offset_B(layout, image->first_layer); /* 588, 639 */
    cfg.unk_mipmapped = layout->levels > 1;                   /* 589 */
    cfg.width = layout->width_px;                             /* 640-642 */
    cfg.height = layout->height_px;
@@ -706,7 +734,7 @@ agx_metal_image_upload(const struct agx_metal_image *image, void *map, unsigned 
    const unsigned blocksize_B = util_format_get_blocksize(format);
    level += image->first_level; /* a view's levels and layers */
    layer += image->first_layer;
-   char *dst = (char *)map + ail_get_layer_level_B(layout, layer, level);
+   char *dst = (char *)map + image->plane_offset_B + ail_get_layer_level_B(layout, layer, level);
    if (!ail_is_level_twiddled_uncompressed(layout, level)) {
       /* rows of blocks (ail_tile converts its pixels itself) */
       const uint32_t dst_pitch = ail_get_linear_stride_B(layout, level);
@@ -732,7 +760,8 @@ agx_metal_image_download(const struct agx_metal_image *image, const void *map,
    const unsigned blocksize_B = util_format_get_blocksize(format);
    level += image->first_level; /* a view's levels and layers */
    layer += image->first_layer;
-   const char *src = (const char *)map + ail_get_layer_level_B(layout, layer, level);
+   const char *src = (const char *)map + image->plane_offset_B +
+                     ail_get_layer_level_B(layout, layer, level);
    if (!ail_is_level_twiddled_uncompressed(layout, level)) {
       const uint32_t src_pitch = ail_get_linear_stride_B(layout, level);
       const unsigned bx = util_format_get_nblocksx(format, x), by = util_format_get_nblocksy(format, y);
