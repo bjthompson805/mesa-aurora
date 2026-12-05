@@ -311,6 +311,10 @@ namespace IndiumAgx {
       Indium::HazardTrackingMode _hazardTrackingMode;
       bool _hasHeapIndex = false;
       uint32_t _heapIndex = 0;
+      /* a cube's second entry, the 2D array of faces image loads read
+       * (agx_metal_image_storage_differs) */
+      bool _hasStorageHeapIndex = false;
+      uint32_t _storageHeapIndex = 0;
       uint8_t _record[AGX_METAL_TEXTURE_RECORD_BYTES] = {};
    };
 
@@ -828,6 +832,8 @@ namespace IndiumAgx {
       BlitCommandEncoder(std::shared_ptr<Device> device, std::shared_ptr<CommandBuffer> commandBuffer);
       ~BlitCommandEncoder() override;
       bool init();
+      /* whether a command was refused (its work is then dropped) */
+      bool failed() const { return _failed; }
 
       void endEncoding() override;
       void copy(const std::shared_ptr<Indium::Buffer> &source, size_t sourceOffset, const std::shared_ptr<Indium::Buffer> &destination, size_t destinationOffset, size_t size) override;
@@ -998,5 +1004,13 @@ namespace IndiumAgx {
       float _blendColor[4] = {0, 0, 0, 0}; /* Metal's default */
       uint32_t _stencilReference[2] = {0, 0}; /* front, back */
       std::shared_ptr<DepthStencilState> _depthStencil;
+      /* the pass's visibilityResultBuffer, the mode and slot draws count
+       * into (setVisibilityResultMode), and every slot the pass names,
+       * which are zeroed before it runs */
+      std::shared_ptr<Buffer> _visibilityBuffer;
+      enum agx_metal_visibility _visibility = AGX_METAL_VISIBILITY_NONE;
+      uint32_t _visibilitySlot = 0;
+      std::vector<uint32_t> _visibilitySlots;
+      bool zeroVisibilitySlots();
    };
 };

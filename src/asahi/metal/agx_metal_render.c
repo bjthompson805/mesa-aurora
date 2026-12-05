@@ -1802,6 +1802,16 @@ pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d, uint64_t 
    fields.back_stencil_reference = stencil_active ? d->stencil.back.reference : 0;
    fields.front_stencil = stencil_active ? stencil_face(&d->stencil.front) : stencil_face_disabled();
    fields.back_stencil = stencil_active ? stencil_face(&d->stencil.back) : stencil_face_disabled();
+   /* 9773-9774: the occlusion mode and the slot of the render's table
+    * (isp_oclqry_base) the samples count into */
+   if (d->visibility != AGX_METAL_VISIBILITY_NONE) {
+      if (d->visibility_slot >= AGX_METAL_MAX_VISIBILITY_SLOTS)
+         REFUSE("visibility result offset past the hardware's slots");
+      fields.visibility_mode = d->visibility == AGX_METAL_VISIBILITY_COUNTING
+                                  ? AGX_VISIBILITY_MODE_COUNTING
+                                  : AGX_VISIBILITY_MODE_BOOLEAN;
+      fields.visibility_index = d->visibility_slot;
+   }
    struct agx_ppp_hal300_graphics_core state;
    if (!agx_ppp_hal300_graphics_core_pack(CHIP, &fields, &state))
       REFUSE("HAL300 graphics core refused");
@@ -2284,7 +2294,10 @@ agx_metal_pass_end(struct agx_metal_pass *pass, struct agx_metal_command *out,
                                      &cmd);
    cmd.isp_scissor_base = isp_scissor;
    cmd.isp_dbias_base = isp_zbias;
-   cmd.isp_oclqry_base = pass->ctx->occlusion->va->addr;
+   /* hk_queue.c:357: the table the draws' visibility slots index; Metal's
+    * visibilityResultBuffer when the pass has one */
+   cmd.isp_oclqry_base = pass->desc.visibility_va ? pass->desc.visibility_va
+                                                  : pass->ctx->occlusion->va->addr;
    /* hk_cmd_draw.c:5246-5283: a cleared or stored target processes empty
     * tiles */
    cmd.flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;

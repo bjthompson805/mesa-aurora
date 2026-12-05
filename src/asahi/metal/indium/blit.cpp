@@ -7,8 +7,9 @@
  * which the command buffer submits in encoding order like a compute
  * encoder's. Every region and range is checked against its resource first;
  * a copy refused is logged and the encoder's work dropped, never
- * approximated. Textures: 2D, 2D array (slices), not multisample, not the
- * combined depth/stencil format.
+ * approximated. Textures: 1D, 2D, cubes and arrays of them (slices: layers,
+ * a cube's faces), 3D (one slice, its depth a region's z: copied a depth
+ * plane at a time); not multisample, not the combined depth/stencil format.
  */
 
 #include "indium_agx.hpp"
@@ -111,21 +112,41 @@ std::shared_ptr<Buffer> BlitCommandEncoder::buffer(const std::shared_ptr<Indium:
    return buffer;
 }
 
+/* the extent of LEVEL of a texture: width, height, and a 3D texture's depth
+ * (1 for every other type) */
+static Indium::Size levelSize(const Texture &t, size_t level) {
+   const struct agx_metal_image *image = t.image();
+   const struct ail_layout *l = agx_metal_image_layout(image);
+   if (level >= agx_metal_image_levels(image))
+      return Indium::Size {0, 0, 0};
+   const bool is3d = agx_metal_image_type(image) == AGX_METAL_IMAGE_3D;
+   return Indium::Size {u_minify(l->width_px, unsigned(level)), u_minify(l->height_px, unsigned(level)),
+                        is3d ? u_minify(l->depth_px, unsigned(level)) : 1};
+}
+
 bool BlitCommandEncoder::inside(const Texture &t, size_t slice, size_t level, Indium::Origin origin,
                                 Indium::Size size, const char *method) {
-   const struct ail_layout *l = agx_metal_image_layout(t.image());
-   const size_t w = level < l->levels ? u_minify(l->width_px, unsigned(level)) : 0;
-   const size_t h = level < l->levels ? u_minify(l->height_px, unsigned(level)) : 0;
-   if (level >= l->levels || slice >= l->depth_px || origin.z != 0 || size.depth != 1 ||
-       origin.x > w || size.width > w - origin.x || origin.y > h || size.height > h - origin.y) {
-      log("%s: level %zu, slice %zu, (%zu, %zu, %zu) + %zux%zux%zu is not inside the %zux%zu level "
+   const unsigned levels = agx_metal_image_levels(t.image());
+   const unsigned slices = agx_metal_image_slices(t.image());
+   const Indium::Size e = levelSize(t, level);
+   if (level >= levels || slice >= slices || origin.x > e.width || size.width > e.width - origin.x ||
+       origin.y > e.height || size.height > e.height - origin.y || origin.z > e.depth ||
+       size.depth > e.depth - origin.z) {
+      log("%s: level %zu, slice %zu, (%zu, %zu, %zu) + %zux%zux%zu is not inside the %zux%zux%zu level "
           "of %u levels and %u slices",
-          method, level, slice, origin.x, origin.y, origin.z, size.width, size.height, size.depth, w, h,
-          l->levels, l->depth_px);
+          method, level, slice, origin.x, origin.y, origin.z, size.width, size.height, size.depth, e.width,
+          e.height, e.depth, levels, slices);
       _failed = true;
       return false;
    }
    return true;
+}
+
+/* the image layer of depth plane Z of a region at ORIGIN in SLICE: a 3D
+ * texture's planes are its layers (slice 0, ail's mipmapped_z layout), every
+ * other type's region is one plane deep at z 0 (inside) */
+static unsigned layerOf(size_t slice, Indium::Origin origin, size_t z) {
+   return unsigned(slice + origin.z + z);
 }
 
 void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Buffer> &source, size_t sourceOffset,
@@ -156,8 +177,20 @@ static bool linearFits(size_t offset, size_t bytesPerRow, size_t rows, size_t ro
    return offset <= length && span <= length - offset;
 }
 
+/* a linear side of DEPTH planes BYTES_PER_IMAGE apart, each as linearFits;
+ * the planes may not overlap (Metal's rule for bytesPerImage) */
+static bool linearFits3d(size_t offset, size_t bytesPerRow, size_t bytesPerImage, size_t rows,
+                         size_t rowBytes, size_t depth, size_t length) {
+   if (depth <= 1)
+      return linearFits(offset, bytesPerRow, rows, rowBytes, length);
+   const uint64_t plane = rows ? uint64_t(bytesPerRow) * (rows - 1) + rowBytes : 0;
+   if (bytesPerImage < plane || offset > length || (length - offset) / bytesPerImage < depth - 1)
+      return false;
+   return linearFits(offset + bytesPerImage * (depth - 1), bytesPerRow, rows, rowBytes, length);
+}
+
 void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Buffer> &source, size_t sourceOffset,
-                              size_t sourceBytesPerRow, size_t, Indium::Size sourceSize,
+                              size_t sourceBytesPerRow, size_t sourceBytesPerImage, Indium::Size sourceSize,
                               const std::shared_ptr<Indium::Texture> &destination, size_t destinationSlice,
                               size_t destinationLevel, Indium::Origin destinationOrigin, Indium::BlitOption options) {
    const char *method = "copyFromBuffer:toTexture:";
@@ -174,24 +207,31 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Buffer> &source, siz
    const enum pipe_format format = pipe_format(agx_metal_image_pipe_format(dst->image()));
    const size_t rows = util_format_get_nblocksy(format, unsigned(sourceSize.height));
    const size_t rowBytes = util_format_get_stride(format, unsigned(sourceSize.width));
-   if (!linearFits(sourceOffset, sourceBytesPerRow, rows, rowBytes, src->length())) {
-      check(false, method, "the source rows are past the buffer, or bytesPerRow is too small");
+   if (!linearFits3d(sourceOffset, sourceBytesPerRow, sourceBytesPerImage, rows, rowBytes, sourceSize.depth,
+                     src->length())) {
+      check(false, method, "the source rows are past the buffer, or bytesPerRow or bytesPerImage is too small");
       return;
    }
-   const struct agx_metal_blit_surface d = {agx_metal_image_layout(dst->image()), dst->va(),
-                                            unsigned(destinationLevel), unsigned(destinationSlice)};
-   const struct agx_metal_blit_surface s = {nullptr, 0, 0, 0, src->va() + sourceOffset,
-                                            uint32_t(sourceBytesPerRow)};
-   const char *why = nullptr;
-   check(agx_metal_blit_copy_image(_blit, format, &d, uint32_t(destinationOrigin.x), uint32_t(destinationOrigin.y),
-                                   &s, 0, 0, uint32_t(sourceSize.width), uint32_t(sourceSize.height), &why),
-         method, why);
+   for (size_t z = 0; z < sourceSize.depth && !_failed; z++) {
+      const struct agx_metal_blit_surface d = {agx_metal_image_layout(dst->image()), dst->va(),
+                                               unsigned(destinationLevel),
+                                               layerOf(destinationSlice, destinationOrigin, z)};
+      const struct agx_metal_blit_surface s = {nullptr, 0, 0, 0,
+                                               src->va() + sourceOffset + z * sourceBytesPerImage,
+                                               uint32_t(sourceBytesPerRow)};
+      const char *why = nullptr;
+      check(agx_metal_blit_copy_image(_blit, format, &d, uint32_t(destinationOrigin.x),
+                                      uint32_t(destinationOrigin.y), &s, 0, 0, uint32_t(sourceSize.width),
+                                      uint32_t(sourceSize.height), &why),
+            method, why);
+   }
 }
 
 void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, size_t sourceSlice, size_t sourceLevel,
                               Indium::Origin sourceOrigin, Indium::Size sourceSize,
                               const std::shared_ptr<Indium::Buffer> &destination, size_t destinationOffset,
-                              size_t destinationBytesPerRow, size_t, Indium::BlitOption options) {
+                              size_t destinationBytesPerRow, size_t destinationBytesPerImage,
+                              Indium::BlitOption options) {
    const char *method = "copyFromTexture:toBuffer:";
    auto src = texture(source, method);
    auto dst = buffer(destination, method);
@@ -206,18 +246,24 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, si
    const enum pipe_format format = pipe_format(agx_metal_image_pipe_format(src->image()));
    const size_t rows = util_format_get_nblocksy(format, unsigned(sourceSize.height));
    const size_t rowBytes = util_format_get_stride(format, unsigned(sourceSize.width));
-   if (!linearFits(destinationOffset, destinationBytesPerRow, rows, rowBytes, dst->length())) {
-      check(false, method, "the destination rows are past the buffer, or bytesPerRow is too small");
+   if (!linearFits3d(destinationOffset, destinationBytesPerRow, destinationBytesPerImage, rows, rowBytes,
+                     sourceSize.depth, dst->length())) {
+      check(false, method,
+            "the destination rows are past the buffer, or bytesPerRow or bytesPerImage is too small");
       return;
    }
-   const struct agx_metal_blit_surface s = {agx_metal_image_layout(src->image()), src->va(),
-                                            unsigned(sourceLevel), unsigned(sourceSlice)};
-   const struct agx_metal_blit_surface d = {nullptr, 0, 0, 0, dst->va() + destinationOffset,
-                                            uint32_t(destinationBytesPerRow)};
-   const char *why = nullptr;
-   check(agx_metal_blit_copy_image(_blit, format, &d, 0, 0, &s, uint32_t(sourceOrigin.x), uint32_t(sourceOrigin.y),
-                                   uint32_t(sourceSize.width), uint32_t(sourceSize.height), &why),
-         method, why);
+   for (size_t z = 0; z < sourceSize.depth && !_failed; z++) {
+      const struct agx_metal_blit_surface s = {agx_metal_image_layout(src->image()), src->va(),
+                                               unsigned(sourceLevel), layerOf(sourceSlice, sourceOrigin, z)};
+      const struct agx_metal_blit_surface d = {nullptr, 0, 0, 0,
+                                               dst->va() + destinationOffset + z * destinationBytesPerImage,
+                                               uint32_t(destinationBytesPerRow)};
+      const char *why = nullptr;
+      check(agx_metal_blit_copy_image(_blit, format, &d, 0, 0, &s, uint32_t(sourceOrigin.x),
+                                      uint32_t(sourceOrigin.y), uint32_t(sourceSize.width),
+                                      uint32_t(sourceSize.height), &why),
+            method, why);
+   }
 }
 
 void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, size_t sourceSlice, size_t sourceLevel,
@@ -234,15 +280,19 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, si
    /* the source's format; the destination's element must be the same size
     * (agx_metal_blit_copy_image checks) */
    const enum pipe_format format = pipe_format(agx_metal_image_pipe_format(src->image()));
-   const struct agx_metal_blit_surface s = {agx_metal_image_layout(src->image()), src->va(),
-                                            unsigned(sourceLevel), unsigned(sourceSlice)};
-   const struct agx_metal_blit_surface d = {agx_metal_image_layout(dst->image()), dst->va(),
-                                            unsigned(destinationLevel), unsigned(destinationSlice)};
-   const char *why = nullptr;
-   check(agx_metal_blit_copy_image(_blit, format, &d, uint32_t(destinationOrigin.x), uint32_t(destinationOrigin.y),
-                                   &s, uint32_t(sourceOrigin.x), uint32_t(sourceOrigin.y),
-                                   uint32_t(sourceSize.width), uint32_t(sourceSize.height), &why),
-         method, why);
+   for (size_t z = 0; z < sourceSize.depth && !_failed; z++) {
+      const struct agx_metal_blit_surface s = {agx_metal_image_layout(src->image()), src->va(),
+                                               unsigned(sourceLevel), layerOf(sourceSlice, sourceOrigin, z)};
+      const struct agx_metal_blit_surface d = {agx_metal_image_layout(dst->image()), dst->va(),
+                                               unsigned(destinationLevel),
+                                               layerOf(destinationSlice, destinationOrigin, z)};
+      const char *why = nullptr;
+      check(agx_metal_blit_copy_image(_blit, format, &d, uint32_t(destinationOrigin.x),
+                                      uint32_t(destinationOrigin.y), &s, uint32_t(sourceOrigin.x),
+                                      uint32_t(sourceOrigin.y), uint32_t(sourceSize.width),
+                                      uint32_t(sourceSize.height), &why),
+            method, why);
+   }
 }
 
 void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, size_t sourceSlice, size_t sourceLevel,
@@ -253,11 +303,9 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, si
       texture(source, "copyFromTexture:sourceSlice:...sliceCount:levelCount:"); /* logs */
       return;
    }
-   const struct ail_layout *l = agx_metal_image_layout(src->image());
    for (size_t level = 0; level < levelCount && !_failed; level++) {
       const size_t sl = sourceLevel + level;
-      const Indium::Size size {sl < l->levels ? u_minify(l->width_px, unsigned(sl)) : 0,
-                               sl < l->levels ? u_minify(l->height_px, unsigned(sl)) : 0, 1};
+      const Indium::Size size = levelSize(*src, sl);
       for (size_t slice = 0; slice < sliceCount && !_failed; slice++)
          copy(source, sourceSlice + slice, sl, Indium::Origin {0, 0, 0}, size, destination,
               destinationSlice + slice, destinationLevel + level, Indium::Origin {0, 0, 0});
@@ -273,8 +321,8 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source,
       texture(source, "copyFromTexture:toTexture:"); /* logs */
       return;
    }
-   const struct ail_layout *l = agx_metal_image_layout(src->image());
-   copy(source, 0, 0, destination, 0, 0, l->depth_px, l->levels);
+   copy(source, 0, 0, destination, 0, 0, agx_metal_image_slices(src->image()),
+        agx_metal_image_levels(src->image()));
 }
 
 void BlitCommandEncoder::fillBuffer(const std::shared_ptr<Indium::Buffer> &b, Indium::Range<size_t> range,
@@ -296,6 +344,12 @@ void BlitCommandEncoder::generateMipmapsForTexture(const std::shared_ptr<Indium:
    auto tex = texture(t, method);
    if (!tex)
       return;
+   if (agx_metal_image_type(tex->image()) == AGX_METAL_IMAGE_3D) {
+      /* agx_metal_blit_mipmaps filters each layer in 2D; a 3D chain also
+       * halves the depth */
+      check(false, method, "mipmaps of a 3D texture are not handled yet");
+      return;
+   }
    const char *why = nullptr;
    check(agx_metal_blit_mipmaps(_blit, agx_metal_image_layout(tex->image()), tex->va(), &why), method, why);
 }

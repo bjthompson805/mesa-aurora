@@ -43,12 +43,20 @@ enum agx_metal_image_type {
    AGX_METAL_IMAGE_2D,
    AGX_METAL_IMAGE_2D_ARRAY,
    AGX_METAL_IMAGE_2D_MULTISAMPLE, /* samples 2, 4 or 8 */
+   AGX_METAL_IMAGE_1D,             /* height 1 */
+   AGX_METAL_IMAGE_1D_ARRAY,
+   AGX_METAL_IMAGE_CUBE,           /* square, one cube */
+   AGX_METAL_IMAGE_CUBE_ARRAY,
+   AGX_METAL_IMAGE_3D,             /* depth slices, one layer */
 };
 
 struct agx_metal_image_info {
    unsigned pixel_format; /* MTLPixelFormat */
    enum agx_metal_image_type type;
-   uint32_t width, height, layers, levels;
+   /* depth: a 3D image's, 1 for every other type. layers: Metal's
+    * arrayLength, for a cube or cube array its count of cubes; the image
+    * holds six faces a cube, face f of cube c at layer 6c + f. */
+   uint32_t width, height, depth, layers, levels;
    uint32_t samples; /* 0 or 1, or 2/4/8 for AGX_METAL_IMAGE_2D_MULTISAMPLE */
    /* MTLTextureSwizzle per channel (zero 0, one 1, red 2 .. alpha 5) */
    uint8_t swizzle[4];
@@ -92,9 +100,20 @@ unsigned agx_metal_image_texel_size(const struct agx_metal_image *image);
 
 /* The image at VA, sampled or read (all levels and layers), and written
  * (from level 0, all layers), as native descriptors. The PBE comes with the
- * image-atomic addressing word of Honeykrisp's storage record. */
-bool agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va,
+ * image-atomic addressing word of Honeykrisp's storage record. STORAGE asks
+ * for the descriptor image loads read (hk's HK_DESC_USAGE_STORAGE pack), the
+ * sampled one otherwise; the two differ only for cubes, which image loads
+ * see as 2D arrays of faces (agx_metal_image_storage_differs). */
+bool agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool storage,
                              void *out /* 32 bytes */);
+bool agx_metal_image_storage_differs(const struct agx_metal_image *image);
+/* the image's type, and its level count as created (the layout holds the
+ * whole chain: ail_make_miptree) */
+enum agx_metal_image_type agx_metal_image_type(const struct agx_metal_image *image);
+unsigned agx_metal_image_levels(const struct agx_metal_image *image);
+/* the layers a slice index of Metal's reaches: a cube's faces, an array's
+ * layers; 1 for a 3D image (its slices are depth, a region's z) */
+unsigned agx_metal_image_slices(const struct agx_metal_image *image);
 bool agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va,
                          void *out /* 32 bytes */, uint64_t *atomic_sw);
 /* Honeykrisp's null texture (texture heap entry 0) and null PBE */
@@ -112,9 +131,11 @@ void agx_metal_image_download(const struct agx_metal_image *image, const void *m
                               unsigned w, unsigned h, void *dst, size_t pitch);
 
 /* The argument-table record of a texture: its texture descriptor, its PBE,
- * the heap index both reads take (storage and sampled) and the atomic word. */
+ * the heap indices image loads (storage) and texture instructions (sampled)
+ * take, and the atomic word. */
 void agx_metal_texture_record(void *record /* 96 bytes */, const void *texture,
-                              const void *pbe, uint32_t heap_index, uint64_t atomic_sw);
+                              const void *pbe, uint32_t sampled_index,
+                              uint32_t storage_index, uint64_t atomic_sw);
 
 /* -- samplers ------------------------------------------------------------- */
 

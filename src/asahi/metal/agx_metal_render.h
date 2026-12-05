@@ -170,7 +170,21 @@ struct agx_metal_pass_desc {
     * base is that plane's address) */
    struct agx_metal_attachment stencil;
    uint32_t width, height; /* the render area: the attachments' size */
+   /* the GPU address of the table visibility results accumulate into, one
+    * uint64_t a slot (Metal's visibilityResultBuffer); 0: the context's
+    * own table */
+   uint64_t visibility_va;
 };
+
+/* setVisibilityResultMode: none, or the slot's sample count, or whether
+ * any sample passed (nonzero) */
+enum agx_metal_visibility {
+   AGX_METAL_VISIBILITY_NONE,
+   AGX_METAL_VISIBILITY_BOOLEAN,
+   AGX_METAL_VISIBILITY_COUNTING,
+};
+/* the slots a draw can name: a 15-bit index (agx_ppp_hal300_graphics_core.c) */
+#define AGX_METAL_MAX_VISIBILITY_SLOTS 32768u
 
 enum agx_metal_cull { AGX_METAL_CULL_NONE, AGX_METAL_CULL_FRONT, AGX_METAL_CULL_BACK };
 
@@ -223,6 +237,10 @@ struct agx_metal_draw {
    float blend_constant[4];
    struct agx_metal_depth_state depth;
    struct agx_metal_stencil_state stencil;
+   /* the visibility result the draw's samples count into: a slot of the
+    * pass's table */
+   enum agx_metal_visibility visibility;
+   uint32_t visibility_slot;
    enum agx_metal_primitive primitive;
    uint32_t vertex_start, vertex_count;
    uint32_t instance_count, base_instance;

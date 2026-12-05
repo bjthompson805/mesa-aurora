@@ -41,6 +41,10 @@ static_assert(AGX_METAL_SAMPLER_MAX_BYTES == HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE,
 struct agx_metal_image {
    enum agx_metal_image_type type;
    enum pipe_format format;
+   /* the level count asked for; layout.levels is the whole chain when that
+    * is more than one (ail_make_miptree), as hk's layout is next to
+    * vk.mip_levels */
+   unsigned levels;
    uint8_t swizzle[4]; /* pipe_swizzle */
    /* plane 0: the colour, depth or (Stencil8) stencil plane */
    struct ail_layout layout;
@@ -175,27 +179,43 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
       *why = "pixel format not handled";
       return NULL;
    }
-   if (info->type != AGX_METAL_IMAGE_2D && info->type != AGX_METAL_IMAGE_2D_ARRAY &&
-       info->type != AGX_METAL_IMAGE_2D_MULTISAMPLE) {
+   const enum agx_metal_image_type type = info->type;
+   const bool arrayed = type == AGX_METAL_IMAGE_2D_ARRAY || type == AGX_METAL_IMAGE_1D_ARRAY ||
+                        type == AGX_METAL_IMAGE_CUBE_ARRAY;
+   const bool cube = type == AGX_METAL_IMAGE_CUBE || type == AGX_METAL_IMAGE_CUBE_ARRAY;
+   const bool is_3d = type == AGX_METAL_IMAGE_3D;
+   if (type != AGX_METAL_IMAGE_2D && type != AGX_METAL_IMAGE_2D_ARRAY &&
+       type != AGX_METAL_IMAGE_2D_MULTISAMPLE && type != AGX_METAL_IMAGE_1D &&
+       type != AGX_METAL_IMAGE_1D_ARRAY && !cube && !is_3d) {
       *why = "texture type not handled";
       return NULL;
    }
    /* a multisample image: 2, 4 or 8 samples (hk's sampleCounts), one level
     * and layer; every other image one sample */
    const unsigned samples = MAX2(info->samples, 1);
-   if (info->type == AGX_METAL_IMAGE_2D_MULTISAMPLE
+   if (type == AGX_METAL_IMAGE_2D_MULTISAMPLE
           ? (samples != 2 && samples != 4 && samples != 8) || info->levels != 1
           : samples != 1) {
       *why = "sample count out of range for the texture type";
       return NULL;
    }
-   /* hk's limits (hk_physical_device.c:1188 maxImageDimension2D, 1196
-    * maxImageArrayLayers); levels up to the full chain and AIL_MAX_MIP_LEVELS */
-   const uint32_t max_levels = util_logbase2(MAX2(info->width, info->height)) + 1;
-   if (!info->width || !info->height || info->width > 16384 || info->height > 16384 ||
-       !info->layers || info->layers > 2048 ||
-       (info->type == AGX_METAL_IMAGE_2D && info->layers != 1) || !info->levels ||
-       info->levels > max_levels || info->levels > AIL_MAX_MIP_LEVELS) {
+   /* hk's limits (hk_physical_device.c:1187-1196): 16384 for 1D, 2D and
+    * cube sizes, 2048 for an M5's 3D one and for array layers, which a cube
+    * array counts in faces. A 1D image is 2D of height 1 (hk samples 1D
+    * views as 2D, hk_image_view.c translate_image_view_type), a cube's
+    * faces are square (Vulkan's cube-compatible rule, Metal's too). Levels
+    * up to the full chain, the depth counting for 3D (ail_make_miptree), and
+    * AIL_MAX_MIP_LEVELS. */
+   const uint32_t faces = cube ? 6 : 1;
+   const uint32_t max_size = is_3d ? 2048 : 16384;
+   const uint32_t max_levels =
+      util_logbase2(MAX3(info->width, info->height, is_3d ? info->depth : 1)) + 1;
+   if (!info->width || !info->height || !info->depth || info->width > max_size ||
+       info->height > max_size || info->depth > (is_3d ? max_size : 1) ||
+       ((type == AGX_METAL_IMAGE_1D || type == AGX_METAL_IMAGE_1D_ARRAY) && info->height != 1) ||
+       (cube && info->width != info->height) ||
+       !info->layers || info->layers > 2048 / faces || (!arrayed && info->layers != 1) ||
+       !info->levels || info->levels > max_levels || info->levels > AIL_MAX_MIP_LEVELS) {
       *why = "size, array length or mipmap level count out of range";
       return NULL;
    }
@@ -205,8 +225,9 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
       *why = "out of memory";
       return NULL;
    }
-   image->type = info->type;
+   image->type = type;
    image->format = format;
+   image->levels = info->levels;
    for (unsigned i = 0; i < 4; i++) {
       if (!pipe_swizzle_of(info->swizzle[i], &image->swizzle[i])) {
          free(image);
@@ -221,17 +242,19 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
     * layers in depth_px, writeable and renderable. Uncompressed: hk
     * compresses some M5 images (hk_can_compress_create_info, hk_image.c:
     * 1331-1363); not doing so is my choice, so the texture unit, the PBE and
-    * ail_tile/ail_detile all see plain tiles. */
+    * ail_tile/ail_detile all see plain tiles. A 3D image's slices are its
+    * depth_px with mipmapped_z, a cube's faces layers (hk_image.c:1628-1637:
+    * MAX2(depth, arrayLayers), arrayLayers six a cube). */
    image->layout = (struct ail_layout){
       .policy = ail_layout_policy_for_descriptor_generation(
          agx_chip_descriptor_generation(CHIP)),
       .tiling = AIL_TILING_GPU,
       .compressed = false,
-      .mipmapped_z = false,
+      .mipmapped_z = is_3d,
       .format = format,
       .width_px = info->width,
       .height_px = info->height,
-      .depth_px = info->layers,
+      .depth_px = is_3d ? info->depth : info->layers * faces,
       .levels = info->levels,
       .sample_count_sa = samples,
       .writeable_image = true,
@@ -276,18 +299,91 @@ agx_metal_image_texel_size(const struct agx_metal_image *image)
    return util_format_get_blocksize(image->format);
 }
 
-/* hk_image_view.c pack_texture (220-445) for a view of the whole image:
- * HK_DESC_USAGE_SAMPLED, every level and layer. For the types and formats
- * here the HK_DESC_USAGE_STORAGE pack, which hk puts in the storage heap
- * entry, is the same bytes: they differ only for cube views (cubes_to_2d,
- * 233, 310-315) and padded RGB formats (283-284). */
+enum agx_metal_image_type
+agx_metal_image_type(const struct agx_metal_image *image)
+{
+   return image->type;
+}
+
+unsigned
+agx_metal_image_levels(const struct agx_metal_image *image)
+{
+   return image->levels;
+}
+
+unsigned
+agx_metal_image_slices(const struct agx_metal_image *image)
+{
+   return image->type == AGX_METAL_IMAGE_3D ? 1 : image->layout.depth_px;
+}
+
+static bool
+is_cube(const struct agx_metal_image *image)
+{
+   return image->type == AGX_METAL_IMAGE_CUBE || image->type == AGX_METAL_IMAGE_CUBE_ARRAY;
+}
+
+/* hk packs a cube view's storage descriptor as a 2D array of faces
+ * (cubes_to_2d, hk_image_view.c:233, 92-100, 310-315); for every other type
+ * and the formats here the HK_DESC_USAGE_STORAGE pack is the sampled one
+ * (they differ otherwise only for padded RGB formats, 283-284) */
 bool
-agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, void *out)
+agx_metal_image_storage_differs(const struct agx_metal_image *image)
+{
+   return is_cube(image);
+}
+
+/* translate_image_view_type (hk_image_view.c:57-101) for a view of the
+ * image's own type: 1D as 2D, a cube as a 2D array for storage */
+static enum agx_texture_dimension
+texture_dimension(const struct agx_metal_image *image, bool storage)
+{
+   switch (image->type) {
+   case AGX_METAL_IMAGE_1D:
+   case AGX_METAL_IMAGE_2D:
+      return AGX_TEXTURE_DIMENSION_2D;
+   case AGX_METAL_IMAGE_1D_ARRAY:
+   case AGX_METAL_IMAGE_2D_ARRAY:
+      return AGX_TEXTURE_DIMENSION_2D_ARRAY;
+   case AGX_METAL_IMAGE_2D_MULTISAMPLE:
+      return AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED;
+   case AGX_METAL_IMAGE_CUBE:
+      return storage ? AGX_TEXTURE_DIMENSION_2D_ARRAY : AGX_TEXTURE_DIMENSION_CUBE;
+   case AGX_METAL_IMAGE_CUBE_ARRAY:
+      return storage ? AGX_TEXTURE_DIMENSION_2D_ARRAY : AGX_TEXTURE_DIMENSION_CUBE_ARRAY;
+   case AGX_METAL_IMAGE_3D:
+      return AGX_TEXTURE_DIMENSION_3D;
+   }
+   UNREACHABLE("image type");
+}
+
+/* hk_image_view.c pack_texture (220-445) for a view of the whole image:
+ * HK_DESC_USAGE_SAMPLED or (STORAGE) HK_DESC_USAGE_STORAGE, every level and
+ * layer. */
+bool
+agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool storage, void *out)
 {
    const struct ail_layout *layout = &image->layout;
    const enum pipe_format p_format = image->format;
    const struct util_format_description *desc = util_format_description(p_format);
-   const unsigned layers = image->type == AGX_METAL_IMAGE_2D_ARRAY ? layout->depth_px : 1;
+   /* the descriptor's depth (322-330, 423): a 3D image's depth, a cube's
+    * count of cubes when sampled, every other view's layers (one for a type
+    * without them; the layout's depth_px is the layer count otherwise) */
+   unsigned layers;
+   switch (image->type) {
+   case AGX_METAL_IMAGE_2D_ARRAY:
+   case AGX_METAL_IMAGE_1D_ARRAY:
+   case AGX_METAL_IMAGE_3D:
+      layers = layout->depth_px;
+      break;
+   case AGX_METAL_IMAGE_CUBE:
+   case AGX_METAL_IMAGE_CUBE_ARRAY:
+      layers = storage ? layout->depth_px : layout->depth_px / 6;
+      break;
+   default:
+      layers = 1;
+      break;
+   }
 
    /* the format's swizzle composed with the texture's (269-274, 317) */
    const uint8_t format_swizzle[4] = {
@@ -297,12 +393,8 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, void *
    util_format_compose_swizzles(format_swizzle, image->swizzle, out_swizzle);
 
    struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
-   /* translate_image_view_type (57-101): 2D, 2D array or 2D multisampled,
-    * with the sample count (426-428) */
-   cfg.dimension = image->type == AGX_METAL_IMAGE_2D_ARRAY ? AGX_TEXTURE_DIMENSION_2D_ARRAY
-                   : image->type == AGX_METAL_IMAGE_2D_MULTISAMPLE
-                      ? AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED
-                      : AGX_TEXTURE_DIMENSION_2D;
+   /* translate_image_view_type (57-101), with the sample count (426-428) */
+   cfg.dimension = texture_dimension(image, storage);
    if (layout->sample_count_sa > 1)
       cfg.samples = agx_translate_sample_count(layout->sample_count_sa);
    cfg.layout = agx_translate_layout(layout->tiling);           /* 324 */
@@ -317,7 +409,7 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, void *
    cfg.width = layout->width_px;
    cfg.height = layout->height_px;
    cfg.first_level = 0;
-   cfg.last_level = layout->levels - 1;
+   cfg.last_level = image->levels - 1; /* the view's level count (356-358) */
    cfg.srgb = desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB; /* 401 */
    cfg.unk_mipmapped = layout->levels > 1;                      /* 402 */
    cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3; /* 403 */
@@ -369,7 +461,7 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
    cfg.height = layout->height_px;
    cfg.level = 0;
    cfg.layers = 1;                                           /* 656 */
-   cfg.levels = layout->levels;                              /* 665 */
+   cfg.levels = image->levels;                               /* 665 */
    cfg.page_aligned_layers = layout->page_aligned_layers;    /* 678 */
 
    /* the image-atomic word of the storage record (727-743) */
@@ -445,18 +537,19 @@ agx_metal_image_download(const struct agx_metal_image *image, const void *map,
  * AGX_G17P_IMAGE_ATOMIC_SW_OFFSET, a zero store window (the native store).
  * The sampled heap index of a sampled record (hk_descriptor_set.h:61-64)
  * sits at AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, inside the same 96 bytes: the
- * table's record serves both (agx_metal.h), and both indices are the
- * texture's one heap entry (see agx_metal_image_texture). */
+ * table's record serves both (agx_metal.h). The two indices are one heap
+ * entry but for a cube, whose storage entry is its faces as a 2D array
+ * (agx_metal_image_storage_differs). */
 void
 agx_metal_texture_record(void *record, const void *texture, const void *pbe,
-                         uint32_t heap_index, uint64_t atomic_sw)
+                         uint32_t sampled_index, uint32_t storage_index, uint64_t atomic_sw)
 {
    uint8_t *r = record;
    memset(r, 0, AGX_METAL_TEXTURE_RECORD_BYTES);
    memcpy(r + AGX_METAL_TEXTURE_DESCRIPTOR, texture, HK_TEXTURE_DESCRIPTOR_AGX3_SIZE);
    memcpy(r + AGX_METAL_TEXTURE_PBE, pbe, HK_PBE_DESCRIPTOR_AGX3_SIZE);
-   memcpy(r + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, &heap_index, 4);
-   memcpy(r + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, &heap_index, 4);
+   memcpy(r + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, &storage_index, 4);
+   memcpy(r + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, &sampled_index, 4);
    memcpy(r + AGX_G17P_IMAGE_ATOMIC_SW_OFFSET, &atomic_sw, 8);
 }
 

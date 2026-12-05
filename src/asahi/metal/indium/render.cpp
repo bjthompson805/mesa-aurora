@@ -10,6 +10,7 @@
 
 #include "indium_agx.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 using namespace IndiumAgx;
@@ -238,10 +239,12 @@ uint64_t RenderCommandEncoder::alloc(enum agx_metal_mem_kind kind, size_t size, 
  * stencil attachments, one sample, one layer) */
 bool RenderCommandEncoder::init() {
    const auto &d = _descriptor;
-   if (d.visibilityResultBuffer || d.rasterizationRateMap || !d.sampleBufferAttachments.empty() ||
-       d.renderTargetArrayLength > 1) {
+   if (d.rasterizationRateMap || !d.sampleBufferAttachments.empty() || d.renderTargetArrayLength > 1) {
       INDIUM_AGX_NOT_IMPLEMENTED("renderCommandEncoder with visibility results, rate maps, "
                                  "counters or layered rendering");
+      log("renderCommandEncoder: visibility buffer %d, rate map %d, %zu counter attachments, "
+          "%zu layers", d.visibilityResultBuffer != nullptr, d.rasterizationRateMap != nullptr,
+          d.sampleBufferAttachments.size(), size_t(d.renderTargetArrayLength));
       return false;
    }
    struct agx_metal_pass_desc pass {};
@@ -351,6 +354,18 @@ bool RenderCommandEncoder::init() {
    /* Metal's defaults: the viewport is the whole target, no scissor */
    _viewport = Indium::Viewport {0, 0, double(pass.width), double(pass.height), 0, 1};
 
+   /* the visibility results: the render's occlusion table is the buffer
+    * itself (64-bit results, Metal's offset / 8 a slot) */
+   if (d.visibilityResultBuffer) {
+      _visibilityBuffer = std::dynamic_pointer_cast<Buffer>(d.visibilityResultBuffer);
+      if (!_visibilityBuffer) {
+         log("renderCommandEncoder: the visibility result buffer is not a buffer of this device");
+         return false;
+      }
+      pass.visibility_va = _visibilityBuffer->va();
+      _retained.push_back(_visibilityBuffer);
+   }
+
    struct agx_metal_render_context *ctx = _device->renderContext();
    const char *why = nullptr;
    _pass = ctx ? agx_metal_pass_begin(ctx, &_allocator, &pass, &why) : nullptr;
@@ -385,6 +400,11 @@ void RenderCommandEncoder::finish() {
    }
    if (!agx_metal_pass_end(pass, &stream->command, &why)) {
       log("ending a render pass failed: %s; its work is dropped", why);
+      _commandBuffer->encoderEnded(this, nullptr);
+      return;
+   }
+   if (!zeroVisibilitySlots()) {
+      log("zeroing the pass's visibility results failed; its work is dropped");
       _commandBuffer->encoderEnded(this, nullptr);
       return;
    }
@@ -483,9 +503,57 @@ void RenderCommandEncoder::setDepthStoreActionOptions(Indium::StoreActionOptions
 void RenderCommandEncoder::setStencilStoreAction(Indium::StoreAction) {}
 void RenderCommandEncoder::setStencilStoreActionOptions(Indium::StoreActionOptions) {}
 
-void RenderCommandEncoder::setVisibilityResultMode(Indium::VisibilityResultMode mode, size_t) {
-   if (mode != Indium::VisibilityResultMode::Disabled)
-      INDIUM_AGX_NOT_IMPLEMENTED("RenderCommandEncoder::setVisibilityResultMode");
+/* Apple's setVisibilityResultMode:offset: documentation: the result is a
+ * 64-bit value at OFFSET, a multiple of 8, of the pass's
+ * visibilityResultBuffer, written after the pass: nonzero when a sample
+ * passed (Boolean), or the samples that passed (Counting); one offset is
+ * set once a pass. The hardware adds each draw's samples to its slot
+ * (isp_oclqry_base + 8 * index), so the pass zeroes its slots before it
+ * runs (MTLVisibilityResultTypeReset, "reset visibility result data when
+ * you create a render command encoder"; reset only the slots the pass
+ * names, my choice). */
+void RenderCommandEncoder::setVisibilityResultMode(Indium::VisibilityResultMode mode, size_t offset) {
+   if (mode == Indium::VisibilityResultMode::Disabled) {
+      _visibility = AGX_METAL_VISIBILITY_NONE;
+      return;
+   }
+   if (mode != Indium::VisibilityResultMode::Boolean && mode != Indium::VisibilityResultMode::Counting) {
+      log("setVisibilityResultMode: mode %zu out of range", size_t(mode));
+      _failed = true;
+      return;
+   }
+   if (!_visibilityBuffer || offset % 8 != 0 || offset / 8 >= AGX_METAL_MAX_VISIBILITY_SLOTS ||
+       offset > _visibilityBuffer->length() || _visibilityBuffer->length() - offset < 8) {
+      log("setVisibilityResultMode: offset %zu: no visibility result buffer, not a multiple of 8, or "
+          "past the buffer or the hardware's %u slots", offset, AGX_METAL_MAX_VISIBILITY_SLOTS);
+      _failed = true;
+      return;
+   }
+   _visibility = mode == Indium::VisibilityResultMode::Counting ? AGX_METAL_VISIBILITY_COUNTING
+                                                                : AGX_METAL_VISIBILITY_BOOLEAN;
+   _visibilitySlot = uint32_t(offset / 8);
+   _visibilitySlots.push_back(_visibilitySlot);
+}
+
+/* A blit stream, ahead of the pass's, that zeroes the slots it names
+ * (setVisibilityResultMode), each run of neighbouring slots one fill. */
+bool RenderCommandEncoder::zeroVisibilitySlots() {
+   if (_visibilitySlots.empty())
+      return true;
+   std::sort(_visibilitySlots.begin(), _visibilitySlots.end());
+   auto blit = std::make_shared<BlitCommandEncoder>(_device, _commandBuffer);
+   if (!blit->init())
+      return false;
+   for (size_t i = 0; i < _visibilitySlots.size();) {
+      size_t j = i + 1;
+      while (j < _visibilitySlots.size() && _visibilitySlots[j] <= _visibilitySlots[j - 1] + 1)
+         j++;
+      const size_t first = _visibilitySlots[i], last = _visibilitySlots[j - 1];
+      blit->fillBuffer(_visibilityBuffer, Indium::Range<size_t> {first * 8, (last - first + 1) * 8}, 0);
+      i = j;
+   }
+   blit->endEncoding();
+   return !blit->failed();
 }
 
 void RenderCommandEncoder::sampleCounters(const std::shared_ptr<Indium::CounterSampleBuffer> &, size_t, bool) {
@@ -712,6 +780,8 @@ void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method, ui
    }
    const struct agx_metal_render_pipeline *pipeline = _pipeline->agx();
    d.pipeline = pipeline;
+   d.visibility = _visibility;
+   d.visibility_slot = _visibilitySlot;
    const unsigned tableSize = agx_metal_table_size();
    void *vsCpu, *fsCpu;
    d.vs_table = alloc(AGX_METAL_MEM_DATA, tableSize, 64, &vsCpu);

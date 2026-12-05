@@ -159,11 +159,17 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
    }
    enum agx_metal_image_type type;
    switch (descriptor.textureType) {
+   case Indium::TextureType::e1D: type = AGX_METAL_IMAGE_1D; break;
+   case Indium::TextureType::e1DArray: type = AGX_METAL_IMAGE_1D_ARRAY; break;
    case Indium::TextureType::e2D: type = AGX_METAL_IMAGE_2D; break;
    case Indium::TextureType::e2DArray: type = AGX_METAL_IMAGE_2D_ARRAY; break;
    case Indium::TextureType::e2DMultisample: type = AGX_METAL_IMAGE_2D_MULTISAMPLE; break;
+   case Indium::TextureType::eCube: type = AGX_METAL_IMAGE_CUBE; break;
+   case Indium::TextureType::eCubeArray: type = AGX_METAL_IMAGE_CUBE_ARRAY; break;
+   case Indium::TextureType::e3D: type = AGX_METAL_IMAGE_3D; break;
    default:
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture of a type other than 2D, 2D array and 2D multisample");
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture of a 2D multisample array or texture buffer");
+      log("newTexture: texture type %d", int(descriptor.textureType));
       return nullptr;
    }
    if ((type == AGX_METAL_IMAGE_2D_MULTISAMPLE) != (descriptor.sampleCount > 1)) {
@@ -178,11 +184,12 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
    }
    const bool writable = (static_cast<size_t>(descriptor.usage) &
                           static_cast<size_t>(Indium::TextureUsage::ShaderWrite)) != 0;
-   if (writable && type != AGX_METAL_IMAGE_2D) {
+   if (writable && type != AGX_METAL_IMAGE_2D && type != AGX_METAL_IMAGE_1D) {
       /* the M5 stores to a layered image as 3D (hk_image_view.c:514-524) and
        * to a multisample one through buffer addressing (591-600), not
        * exercised here yet: refused until they are (my choice) */
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (2D array or multisample with ShaderWrite)");
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (layered, 3D or multisample with ShaderWrite)");
+      log("newTexture: texture type %d with ShaderWrite", int(descriptor.textureType));
       return nullptr;
    }
    if (writable && isSrgb(descriptor.pixelFormat)) {
@@ -190,13 +197,11 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
       refuseFormat(descriptor.pixelFormat, "ShaderWrite of an sRGB format not handled");
       return nullptr;
    }
-   if (descriptor.depth != 1 ||
-       (type != AGX_METAL_IMAGE_2D_ARRAY && descriptor.arrayLength != 1) ||
-       descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX ||
+   /* the rest of each type's rules agx_metal_image_create checks */
+   if (descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX || descriptor.depth > UINT32_MAX ||
        descriptor.arrayLength > UINT32_MAX || descriptor.mipmapLevelCount > UINT32_MAX) {
-      log("newTexture: %zux%zux%zu, %zu layers, %zu levels: not a 2D texture's size",
-          descriptor.width, descriptor.height, descriptor.depth, descriptor.arrayLength,
-          descriptor.mipmapLevelCount);
+      log("newTexture: %zux%zux%zu, %zu layers, %zu levels: out of range", descriptor.width,
+          descriptor.height, descriptor.depth, descriptor.arrayLength, descriptor.mipmapLevelCount);
       return nullptr;
    }
 
@@ -205,6 +210,7 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
    info.type = type;
    info.width = uint32_t(descriptor.width);
    info.height = uint32_t(descriptor.height);
+   info.depth = uint32_t(descriptor.depth);
    info.layers = uint32_t(descriptor.arrayLength);
    info.levels = uint32_t(descriptor.mipmapLevelCount);
    info.samples = uint32_t(descriptor.sampleCount);
@@ -216,8 +222,9 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
    struct agx_metal_image *image = agx_metal_image_create(&info, &why);
    if (!image) {
       if (agx_metal_pixel_format_handled(unsigned(descriptor.pixelFormat)))
-         log("newTexture: %zux%zu, %zu layers, %zu levels: %s", descriptor.width,
-             descriptor.height, descriptor.arrayLength, descriptor.mipmapLevelCount, why);
+         log("newTexture: type %d, %zux%zux%zu, %zu layers, %zu levels: %s",
+             int(descriptor.textureType), descriptor.width, descriptor.height, descriptor.depth,
+             descriptor.arrayLength, descriptor.mipmapLevelCount, why);
       else
          refuseFormat(descriptor.pixelFormat, why);
       return nullptr;
@@ -277,6 +284,8 @@ bool Texture::isAliasable() { return _memory->isAliasable(); }
 Texture::~Texture() {
    if (_hasHeapIndex)
       _device->removeTexture(_heapIndex);
+   if (_hasStorageHeapIndex)
+      _device->removeTexture(_storageHeapIndex);
    agx_metal_image_free(_image);
    if (!_memory->heap())
       _device->released(_memory->size());
@@ -286,7 +295,7 @@ bool Texture::init() {
    uint8_t texture[AGX_METAL_TEXTURE_DESCRIPTOR_BYTES];
    uint8_t pbe[AGX_METAL_PBE_DESCRIPTOR_BYTES];
    uint64_t atomic = 0;
-   if (!agx_metal_image_texture(_image, _memory->va(), texture)) {
+   if (!agx_metal_image_texture(_image, _memory->va(), false, texture)) {
       log("newTexture: the texture descriptor did not pack");
       return false;
    }
@@ -302,7 +311,26 @@ bool Texture::init() {
       return false;
    }
    _hasHeapIndex = true;
-   agx_metal_texture_record(_record, texture, pbe, _heapIndex, atomic);
+   /* A cube's image loads read their own entry, the faces as a 2D array
+    * (hk's storage pack). The record's own descriptor stays the sampled one,
+    * which texture instructions' size and level queries read: an image
+    * load's robustness clamp and an image size query on a cube read it too
+    * (agx_nir_lower_texture.c), and see cubes, not faces -- not handled yet
+    * (my choice; Metal shaders sample cubes). */
+   _storageHeapIndex = _heapIndex;
+   if (agx_metal_image_storage_differs(_image)) {
+      uint8_t storage[AGX_METAL_TEXTURE_DESCRIPTOR_BYTES];
+      if (!agx_metal_image_texture(_image, _memory->va(), true, storage)) {
+         log("newTexture: the storage texture descriptor did not pack");
+         return false;
+      }
+      if (!_device->addTexture(storage, &_storageHeapIndex)) {
+         log("newTexture: the texture heap is full");
+         return false;
+      }
+      _hasStorageHeapIndex = true;
+   }
+   agx_metal_texture_record(_record, texture, pbe, _heapIndex, _storageHeapIndex, atomic);
    return true;
 }
 
@@ -342,14 +370,15 @@ std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat, In
  * uploadRegion/downloadRegion): host access only to a managed or shared
  * texture, a region inside the level, rows at least a region's row apart,
  * for getBytes whole texels a row and whole rows an image; std::runtime_error
- * otherwise. A 2D texture's region is one image deep at z 0; a slice
- * selects the array layer. */
+ * otherwise. A 3D texture's region reaches into its depth (slice 0); every
+ * other type's is one image deep at z 0, and a slice selects the array
+ * layer, or for a cube the face (six a cube). */
 void Texture::checkCopy(const char *method, const Indium::Region &region, size_t level, size_t slice,
                         size_t bytesPerRow, size_t bytesPerImage, bool reading) const {
    const std::string name(method);
    if (_storageMode != Indium::StorageMode::Managed && _storageMode != Indium::StorageMode::Shared)
       throw std::runtime_error("Invalid usage of " + name + " on non-managed and non-shared texture");
-   if (level >= _descriptor.mipmapLevelCount || slice >= _descriptor.arrayLength)
+   if (level >= _descriptor.mipmapLevelCount || slice >= agx_metal_image_slices(_image))
       throw std::runtime_error("Invalid level or slice for " + name);
    /* a depth plane and a stencil plane (Depth32Float_Stencil8) are no one
     * region of texels: not copied this way (my choice) */
@@ -361,7 +390,9 @@ void Texture::checkCopy(const char *method, const Indium::Region &region, size_t
       throw std::runtime_error(name + " of a multisample texture");
    const size_t levelWidth = std::max<size_t>(_descriptor.width >> level, 1);
    const size_t levelHeight = std::max<size_t>(_descriptor.height >> level, 1);
-   if (region.origin.z != 0 || region.size.depth > 1 ||
+   const size_t levelDepth = agx_metal_image_type(_image) == AGX_METAL_IMAGE_3D
+                                ? std::max<size_t>(_descriptor.depth >> level, 1) : 1;
+   if (region.origin.z > levelDepth || region.size.depth > levelDepth - region.origin.z ||
        region.origin.x > levelWidth || region.size.width > levelWidth - region.origin.x ||
        region.origin.y > levelHeight || region.size.height > levelHeight - region.origin.y)
       throw std::runtime_error("Invalid region for " + name);
@@ -372,6 +403,8 @@ void Texture::checkCopy(const char *method, const Indium::Region &region, size_t
       throw std::runtime_error("Invalid bytesPerRow for getBytes: not a whole number of texels");
    if (reading && bytesPerImage != 0 && bytesPerRow != 0 && bytesPerImage % bytesPerRow != 0)
       throw std::runtime_error("Invalid bytesPerImage for getBytes: not a whole number of rows");
+   if (region.size.depth > 1 && bytesPerImage < region.size.height * bytesPerRow)
+      throw std::runtime_error("Invalid bytesPerImage for " + name + ": shorter than an image of the region");
 }
 
 void Texture::replaceRegion(Indium::Region region, size_t mipmapLevel, const void *bytes, size_t bytesPerRow) {
@@ -386,9 +419,13 @@ void Texture::replaceRegion(Indium::Region region, size_t mipmapLevel, size_t sl
    /* one row: its pitch does not matter */
    const size_t pitch = region.size.height > 1 ? bytesPerRow
                                                : region.size.width * agx_metal_image_texel_size(_image);
-   agx_metal_image_upload(_image, _memory->map(), unsigned(mipmapLevel), unsigned(slice),
-                          unsigned(region.origin.x), unsigned(region.origin.y),
-                          unsigned(region.size.width), unsigned(region.size.height), bytes, pitch);
+   /* a 3D texture's depth planes are layers (slice 0, checkCopy) */
+   for (size_t z = 0; z < region.size.depth; z++)
+      agx_metal_image_upload(_image, _memory->map(), unsigned(mipmapLevel),
+                             unsigned(slice + region.origin.z + z), unsigned(region.origin.x),
+                             unsigned(region.origin.y), unsigned(region.size.width),
+                             unsigned(region.size.height),
+                             static_cast<const uint8_t *>(bytes) + z * bytesPerImage, pitch);
 }
 
 void Texture::getBytes(Indium::Region region, size_t mipmapLevel, void *bytes, size_t bytesPerRow) {
@@ -402,9 +439,12 @@ void Texture::getBytes(Indium::Region region, size_t mipmapLevel, size_t slice, 
       return;
    const size_t pitch = region.size.height > 1 ? bytesPerRow
                                                : region.size.width * agx_metal_image_texel_size(_image);
-   agx_metal_image_download(_image, _memory->map(), unsigned(mipmapLevel), unsigned(slice),
-                            unsigned(region.origin.x), unsigned(region.origin.y),
-                            unsigned(region.size.width), unsigned(region.size.height), bytes, pitch);
+   for (size_t z = 0; z < region.size.depth; z++)
+      agx_metal_image_download(_image, _memory->map(), unsigned(mipmapLevel),
+                               unsigned(slice + region.origin.z + z), unsigned(region.origin.x),
+                               unsigned(region.origin.y), unsigned(region.size.width),
+                               unsigned(region.size.height),
+                               static_cast<uint8_t *>(bytes) + z * bytesPerImage, pitch);
 }
 
 /* -- sampler states ------------------------------------------------------- */
