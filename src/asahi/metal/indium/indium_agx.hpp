@@ -253,7 +253,11 @@ namespace IndiumAgx {
    class Texture : public Indium::Texture, public std::enable_shared_from_this<Texture> {
    public:
       Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor &descriptor,
-              struct agx_metal_image *image, std::unique_ptr<GpuMemory> memory);
+              struct agx_metal_image *image, std::shared_ptr<GpuMemory> memory);
+      /* a view of PARENT: IMAGE describes the view, the memory is the
+       * parent's (the view keeps the parent alive) */
+      Texture(std::shared_ptr<Texture> parent, const Indium::TextureDescriptor &descriptor,
+              struct agx_metal_image *image, size_t relativeLevel, size_t relativeSlice);
       ~Texture() override;
       /* the descriptors and the heap entry; false (logged) on failure */
       bool init();
@@ -279,6 +283,9 @@ namespace IndiumAgx {
       bool allowGPUOptimizedContents() const override;
       bool shareable() const override;
       Indium::TextureSwizzleChannels swizzle() const override;
+      std::shared_ptr<Indium::Texture> parentTexture() const override { return _parent; }
+      size_t parentRelativeLevel() const override { return _relativeLevel; }
+      size_t parentRelativeSlice() const override { return _relativeSlice; }
 
       std::shared_ptr<Indium::Texture> newTextureView(Indium::PixelFormat pixelFormat) override;
       std::shared_ptr<Indium::Texture> newTextureView(Indium::PixelFormat pixelFormat, Indium::TextureType textureType, const Indium::Range<size_t> &levels, const Indium::Range<size_t> &layers) override;
@@ -292,13 +299,20 @@ namespace IndiumAgx {
       Indium::StorageMode storageMode() const { return _storageMode; }
       /* the argument table's record (agx_metal_texture_record) */
       const uint8_t *record() const { return _record; }
-      /* for rendering into it: its layout and memory */
+      /* for rendering into it: its layout and memory, and for a view where
+       * it starts in the image's levels and layers */
       const struct agx_metal_image *image() const { return _image; }
       uint64_t va() const { return _memory->va(); }
+      unsigned firstLevel() const { return agx_metal_image_first_level(_image); }
+      unsigned firstLayer() const { return agx_metal_image_first_layer(_image); }
       /* a new dma-buf fd of its memory (createTexture shareable), or -1 */
       int exportFd() const { return _memory->exportFd(); }
 
    private:
+      std::shared_ptr<Indium::Texture> makeView(Indium::PixelFormat pixelFormat, Indium::TextureType textureType,
+                                                const Indium::Range<size_t> &levels,
+                                                const Indium::Range<size_t> &slices,
+                                                const Indium::TextureSwizzleChannels *swizzle);
       /* the rows of REGION at LEVEL and SLICE, checked; throws */
       size_t rowBytes(size_t width) const;
       size_t rows(size_t height) const;
@@ -308,7 +322,10 @@ namespace IndiumAgx {
       std::shared_ptr<Device> _device;
       Indium::TextureDescriptor _descriptor;
       struct agx_metal_image *_image;
-      std::unique_ptr<GpuMemory> _memory;
+      std::shared_ptr<GpuMemory> _memory;
+      /* a view's parent and where it starts in it */
+      std::shared_ptr<Texture> _parent;
+      size_t _relativeLevel = 0, _relativeSlice = 0;
       Indium::StorageMode _storageMode;
       Indium::HazardTrackingMode _hazardTrackingMode;
       bool _hasHeapIndex = false;

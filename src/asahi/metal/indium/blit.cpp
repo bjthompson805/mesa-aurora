@@ -120,8 +120,14 @@ static Indium::Size levelSize(const Texture &t, size_t level) {
    if (level >= agx_metal_image_levels(image))
       return Indium::Size {0, 0, 0};
    const bool is3d = agx_metal_image_type(image) == AGX_METAL_IMAGE_3D;
-   return Indium::Size {u_minify(l->width_px, unsigned(level)), u_minify(l->height_px, unsigned(level)),
-                        is3d ? u_minify(l->depth_px, unsigned(level)) : 1};
+   const unsigned at = t.firstLevel() + unsigned(level); /* a view's levels count from its own */
+   return Indium::Size {u_minify(l->width_px, at), u_minify(l->height_px, at),
+                        is3d ? u_minify(l->depth_px, at) : 1};
+}
+
+/* a level of T as a level of its image (a view starts at its first level) */
+static unsigned levelOf(const Texture &t, size_t level) {
+   return t.firstLevel() + unsigned(level);
 }
 
 bool BlitCommandEncoder::inside(const Texture &t, size_t slice, size_t level, Indium::Origin origin,
@@ -142,11 +148,12 @@ bool BlitCommandEncoder::inside(const Texture &t, size_t slice, size_t level, In
    return true;
 }
 
-/* the image layer of depth plane Z of a region at ORIGIN in SLICE: a 3D
+/* the image layer of depth plane Z of a region at ORIGIN in SLICE of T: a 3D
  * texture's planes are its layers (slice 0, ail's mipmapped_z layout), every
- * other type's region is one plane deep at z 0 (inside) */
-static unsigned layerOf(size_t slice, Indium::Origin origin, size_t z) {
-   return unsigned(slice + origin.z + z);
+ * other type's region is one plane deep at z 0 (inside); a view's slices
+ * start at its first layer */
+static unsigned layerOf(const Texture &t, size_t slice, Indium::Origin origin, size_t z) {
+   return t.firstLayer() + unsigned(slice + origin.z + z);
 }
 
 void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Buffer> &source, size_t sourceOffset,
@@ -214,8 +221,8 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Buffer> &source, siz
    }
    for (size_t z = 0; z < sourceSize.depth && !_failed; z++) {
       const struct agx_metal_blit_surface d = {agx_metal_image_layout(dst->image()), dst->va(),
-                                               unsigned(destinationLevel),
-                                               layerOf(destinationSlice, destinationOrigin, z)};
+                                               levelOf(*dst, destinationLevel),
+                                               layerOf(*dst, destinationSlice, destinationOrigin, z)};
       const struct agx_metal_blit_surface s = {nullptr, 0, 0, 0,
                                                src->va() + sourceOffset + z * sourceBytesPerImage,
                                                uint32_t(sourceBytesPerRow)};
@@ -254,7 +261,8 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, si
    }
    for (size_t z = 0; z < sourceSize.depth && !_failed; z++) {
       const struct agx_metal_blit_surface s = {agx_metal_image_layout(src->image()), src->va(),
-                                               unsigned(sourceLevel), layerOf(sourceSlice, sourceOrigin, z)};
+                                               levelOf(*src, sourceLevel),
+                                               layerOf(*src, sourceSlice, sourceOrigin, z)};
       const struct agx_metal_blit_surface d = {nullptr, 0, 0, 0,
                                                dst->va() + destinationOffset + z * destinationBytesPerImage,
                                                uint32_t(destinationBytesPerRow)};
@@ -282,10 +290,11 @@ void BlitCommandEncoder::copy(const std::shared_ptr<Indium::Texture> &source, si
    const enum pipe_format format = pipe_format(agx_metal_image_pipe_format(src->image()));
    for (size_t z = 0; z < sourceSize.depth && !_failed; z++) {
       const struct agx_metal_blit_surface s = {agx_metal_image_layout(src->image()), src->va(),
-                                               unsigned(sourceLevel), layerOf(sourceSlice, sourceOrigin, z)};
+                                               levelOf(*src, sourceLevel),
+                                               layerOf(*src, sourceSlice, sourceOrigin, z)};
       const struct agx_metal_blit_surface d = {agx_metal_image_layout(dst->image()), dst->va(),
-                                               unsigned(destinationLevel),
-                                               layerOf(destinationSlice, destinationOrigin, z)};
+                                               levelOf(*dst, destinationLevel),
+                                               layerOf(*dst, destinationSlice, destinationOrigin, z)};
       const char *why = nullptr;
       check(agx_metal_blit_copy_image(_blit, format, &d, uint32_t(destinationOrigin.x),
                                       uint32_t(destinationOrigin.y), &s, uint32_t(sourceOrigin.x),
@@ -348,6 +357,11 @@ void BlitCommandEncoder::generateMipmapsForTexture(const std::shared_ptr<Indium:
       /* agx_metal_blit_mipmaps filters each layer in 2D; a 3D chain also
        * halves the depth */
       check(false, method, "mipmaps of a 3D texture are not handled yet");
+      return;
+   }
+   if (tex->parentTexture()) {
+      /* agx_metal_blit_mipmaps fills the whole image's chain, every layer */
+      check(false, method, "mipmaps of a texture view are not handled yet");
       return;
    }
    const char *why = nullptr;

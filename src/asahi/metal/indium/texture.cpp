@@ -277,7 +277,7 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
 }
 
 Texture::Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor &descriptor,
-                 struct agx_metal_image *image, std::unique_ptr<GpuMemory> memory)
+                 struct agx_metal_image *image, std::shared_ptr<GpuMemory> memory)
    : _device(std::move(device)), _descriptor(descriptor), _image(image), _memory(std::move(memory)),
      _storageMode(storageModeOf(descriptor.resourceOptions)),
      _hazardTrackingMode(hazardTrackingModeOf(descriptor.resourceOptions)) {
@@ -285,6 +285,13 @@ Texture::Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor
    if (!_memory->heap())
       _device->allocated(_memory->size());
 }
+
+/* a view allocates nothing: its memory is counted with its parent */
+Texture::Texture(std::shared_ptr<Texture> parent, const Indium::TextureDescriptor &descriptor,
+                 struct agx_metal_image *image, size_t relativeLevel, size_t relativeSlice)
+   : _device(parent->_device), _descriptor(descriptor), _image(image), _memory(parent->_memory),
+     _parent(parent), _relativeLevel(relativeLevel), _relativeSlice(relativeSlice),
+     _storageMode(parent->_storageMode), _hazardTrackingMode(parent->_hazardTrackingMode) {}
 
 std::shared_ptr<Indium::Heap> Texture::heap() { return _memory->heap(); }
 size_t Texture::heapOffset() { return _memory->heapOffset(); }
@@ -297,7 +304,7 @@ Texture::~Texture() {
    if (_hasStorageHeapIndex)
       _device->removeTexture(_storageHeapIndex);
    agx_metal_image_free(_image);
-   if (!_memory->heap())
+   if (!_memory->heap() && !_parent)
       _device->released(_memory->size());
 }
 
@@ -361,19 +368,92 @@ bool Texture::allowGPUOptimizedContents() const { return _descriptor.allowGPUOpt
 bool Texture::shareable() const { return false; }
 Indium::TextureSwizzleChannels Texture::swizzle() const { return _descriptor.swizzle; }
 
-std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Texture::newTextureView");
-   return nullptr;
+/* Texture views: the parent's memory described anew (agx_metal_image_view_
+ * create), with their own heap entries and record (init). The view's size
+ * is the parent's at the view's first level; its array length counts cubes
+ * for a cube type. */
+namespace {
+   bool imageTypeOf(Indium::TextureType type, enum agx_metal_image_type *out) {
+      switch (type) {
+      case Indium::TextureType::e1D: *out = AGX_METAL_IMAGE_1D; return true;
+      case Indium::TextureType::e1DArray: *out = AGX_METAL_IMAGE_1D_ARRAY; return true;
+      case Indium::TextureType::e2D: *out = AGX_METAL_IMAGE_2D; return true;
+      case Indium::TextureType::e2DArray: *out = AGX_METAL_IMAGE_2D_ARRAY; return true;
+      case Indium::TextureType::e2DMultisample: *out = AGX_METAL_IMAGE_2D_MULTISAMPLE; return true;
+      case Indium::TextureType::eCube: *out = AGX_METAL_IMAGE_CUBE; return true;
+      case Indium::TextureType::eCubeArray: *out = AGX_METAL_IMAGE_CUBE_ARRAY; return true;
+      case Indium::TextureType::e3D: *out = AGX_METAL_IMAGE_3D; return true;
+      default: return false;
+      }
+   }
 }
 
-std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat, Indium::TextureType, const Indium::Range<size_t> &, const Indium::Range<size_t> &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Texture::newTextureView (type, levels, layers)");
-   return nullptr;
+std::shared_ptr<Indium::Texture> Texture::makeView(Indium::PixelFormat pixelFormat, Indium::TextureType textureType,
+                                                   const Indium::Range<size_t> &levels,
+                                                   const Indium::Range<size_t> &slices,
+                                                   const Indium::TextureSwizzleChannels *swizzle) {
+   struct agx_metal_view_info info = {};
+   if (!imageTypeOf(textureType, &info.type) || levels.start > UINT32_MAX || levels.length > UINT32_MAX ||
+       slices.start > UINT32_MAX || slices.length > UINT32_MAX) {
+      log("newTextureView: type %d, levels %zu+%zu, slices %zu+%zu out of range", int(textureType),
+          levels.start, levels.length, slices.start, slices.length);
+      return nullptr;
+   }
+   info.pixel_format = unsigned(pixelFormat);
+   info.first_level = uint32_t(levels.start);
+   info.levels = uint32_t(levels.length);
+   info.first_slice = uint32_t(slices.start);
+   info.slices = uint32_t(slices.length);
+   if (swizzle) {
+      info.has_swizzle = true;
+      info.swizzle[0] = uint8_t(swizzle->red);
+      info.swizzle[1] = uint8_t(swizzle->green);
+      info.swizzle[2] = uint8_t(swizzle->blue);
+      info.swizzle[3] = uint8_t(swizzle->alpha);
+   }
+   const char *why = nullptr;
+   struct agx_metal_image *image = agx_metal_image_view_create(_image, &info, &why);
+   if (!image) {
+      log("newTextureView: format %zu, type %d, levels %zu+%zu, slices %zu+%zu of a type %d "
+          "texture: %s", size_t(pixelFormat), int(textureType), levels.start, levels.length,
+          slices.start, slices.length, int(_descriptor.textureType), why);
+      return nullptr;
+   }
+   Indium::TextureDescriptor d = _descriptor;
+   d.textureType = textureType;
+   d.pixelFormat = pixelFormat;
+   d.width = std::max<size_t>(_descriptor.width >> levels.start, 1);
+   d.height = std::max<size_t>(_descriptor.height >> levels.start, 1);
+   d.depth = textureType == Indium::TextureType::e3D ? std::max<size_t>(_descriptor.depth >> levels.start, 1) : 1;
+   d.mipmapLevelCount = levels.length;
+   d.arrayLength = textureType == Indium::TextureType::eCube || textureType == Indium::TextureType::eCubeArray
+                      ? slices.length / 6
+                      : textureType == Indium::TextureType::e3D ? 1 : slices.length;
+   if (swizzle)
+      d.swizzle = *swizzle;
+   auto view = std::make_shared<Texture>(shared_from_this(), d, image, levels.start, slices.start);
+   if (!view->init())
+      return nullptr;
+   return view;
 }
 
-std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat, Indium::TextureType, const Indium::Range<size_t> &, const Indium::Range<size_t> &, const Indium::TextureSwizzleChannels &) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Texture::newTextureView (type, levels, layers, swizzle)");
-   return nullptr;
+/* Metal: the same type, every level and slice */
+std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat pixelFormat) {
+   return makeView(pixelFormat, _descriptor.textureType, Indium::Range<size_t> {0, _descriptor.mipmapLevelCount},
+                   Indium::Range<size_t> {0, agx_metal_image_slices(_image)}, nullptr);
+}
+
+std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat pixelFormat, Indium::TextureType textureType,
+                                                         const Indium::Range<size_t> &levels,
+                                                         const Indium::Range<size_t> &slices) {
+   return makeView(pixelFormat, textureType, levels, slices, nullptr);
+}
+
+std::shared_ptr<Indium::Texture> Texture::newTextureView(Indium::PixelFormat pixelFormat, Indium::TextureType textureType,
+                                                         const Indium::Range<size_t> &levels,
+                                                         const Indium::Range<size_t> &slices,
+                                                         const Indium::TextureSwizzleChannels &swizzle) {
+   return makeView(pixelFormat, textureType, levels, slices, &swizzle);
 }
 
 /* The interface's contract (texture.hpp, and deps/indium texture.cpp

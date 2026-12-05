@@ -44,7 +44,14 @@ struct agx_metal_image {
    /* the level count asked for; layout.levels is the whole chain when that
     * is more than one (ail_make_miptree), as hk's layout is next to
     * vk.mip_levels */
-   unsigned levels;
+   unsigned image_levels;
+   /* what the descriptors describe: the whole image, or a view of it
+    * (agx_metal_image_view_create, as hk_image_view's base_mip_level,
+    * level_count, base_array_layer and layer_count): its first level and
+    * level count, its first layer and layer count in the image's layers (a
+    * cube's faces; a 3D image's depth for a 3D view) */
+   unsigned first_level, levels;
+   unsigned first_layer, layers;
    uint8_t swizzle[4]; /* pipe_swizzle */
    /* plane 0: the colour, depth or (Stencil8) stencil plane */
    struct ail_layout layout;
@@ -283,6 +290,7 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
    }
    image->type = type;
    image->format = format;
+   image->image_levels = info->levels;
    image->levels = info->levels;
    for (unsigned i = 0; i < 4; i++) {
       if (!pipe_swizzle_of(info->swizzle[i], &image->swizzle[i])) {
@@ -324,7 +332,118 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
       ail_make_miptree(&image->stencil_layout);
       image->stencil_offset_B = ALIGN_POT(image->layout.size_B, 128); /* HK_IMAGE_PLANE_ALIGN_B */
    }
+   image->first_level = 0;
+   image->first_layer = 0;
+   image->layers = image->layout.depth_px;
    return image;
+}
+
+/* the types a view of an image of type FROM can have: the 1D ones among
+ * themselves, the 2D, array and cube ones among themselves, 3D and
+ * multisample only as themselves (Vulkan's view-type rules, which Metal's
+ * texture-view table mirrors as far as checked here: my reading) */
+static bool
+view_type_compatible(enum agx_metal_image_type from, enum agx_metal_image_type to)
+{
+   const bool one_d_from = from == AGX_METAL_IMAGE_1D || from == AGX_METAL_IMAGE_1D_ARRAY;
+   const bool one_d_to = to == AGX_METAL_IMAGE_1D || to == AGX_METAL_IMAGE_1D_ARRAY;
+   const bool layered_from = from == AGX_METAL_IMAGE_2D || from == AGX_METAL_IMAGE_2D_ARRAY ||
+                             from == AGX_METAL_IMAGE_CUBE || from == AGX_METAL_IMAGE_CUBE_ARRAY;
+   const bool layered_to = to == AGX_METAL_IMAGE_2D || to == AGX_METAL_IMAGE_2D_ARRAY ||
+                           to == AGX_METAL_IMAGE_CUBE || to == AGX_METAL_IMAGE_CUBE_ARRAY;
+   if (one_d_from || one_d_to)
+      return one_d_from && one_d_to;
+   if (layered_from || layered_to)
+      return layered_from && layered_to;
+   return from == to;
+}
+
+struct agx_metal_image *
+agx_metal_image_view_create(const struct agx_metal_image *parent,
+                            const struct agx_metal_view_info *info, const char **why)
+{
+   const enum pipe_format format = pipe_format_of(info->pixel_format);
+   const enum agx_metal_image_type type = info->type;
+   if (format == PIPE_FORMAT_NONE || !ail_is_valid_pixel_format(format)) {
+      *why = "view pixel format not handled";
+      return NULL;
+   }
+   /* the same texel or block size and block shape (hk views reinterpret
+    * formats of one size class); a depth/stencil image only as itself */
+   if (util_format_get_blocksize(format) != util_format_get_blocksize(parent->format) ||
+       util_format_get_blockwidth(format) != util_format_get_blockwidth(parent->format) ||
+       util_format_get_blockheight(format) != util_format_get_blockheight(parent->format) ||
+       ((parent->has_stencil_plane || util_format_is_depth_or_stencil(parent->format) ||
+         util_format_is_depth_or_stencil(format)) && format != parent->format)) {
+      *why = "a view format of another size class, or of a depth/stencil image";
+      return NULL;
+   }
+   if (!view_type_compatible(parent->type, type)) {
+      *why = "a view type the image's type does not take";
+      return NULL;
+   }
+   /* the levels and layers inside the view's parent (a view of a view
+    * counts from the parent's own first level and layer) */
+   const unsigned parent_slices = parent->type == AGX_METAL_IMAGE_3D ? 1 : parent->layers;
+   if (!info->levels || info->first_level >= parent->levels ||
+       info->levels > parent->levels - info->first_level || !info->slices ||
+       info->first_slice >= parent_slices || info->slices > parent_slices - info->first_slice) {
+      *why = "view levels or slices outside the texture";
+      return NULL;
+   }
+   /* the view's layers for its type: one for 2D and 1D, six for a cube,
+    * whole cubes for a cube array; a 3D view covers the depth */
+   const unsigned layers = info->slices;
+   if (((type == AGX_METAL_IMAGE_2D || type == AGX_METAL_IMAGE_1D ||
+         type == AGX_METAL_IMAGE_2D_MULTISAMPLE) && layers != 1) ||
+       (type == AGX_METAL_IMAGE_CUBE && layers != 6) ||
+       (type == AGX_METAL_IMAGE_CUBE_ARRAY && layers % 6) ||
+       ((type == AGX_METAL_IMAGE_CUBE || type == AGX_METAL_IMAGE_CUBE_ARRAY) &&
+        parent->layout.width_px != parent->layout.height_px)) {
+      *why = "a slice count the view type does not take";
+      return NULL;
+   }
+
+   struct agx_metal_image *view = malloc(sizeof(*view));
+   if (!view) {
+      *why = "out of memory";
+      return NULL;
+   }
+   *view = *parent;
+   view->type = type;
+   view->format = format;
+   view->first_level = parent->first_level + info->first_level;
+   view->levels = info->levels;
+   if (type == AGX_METAL_IMAGE_3D) {
+      view->first_layer = 0;
+      view->layers = parent->layout.depth_px;
+   } else {
+      view->first_layer = parent->first_layer + info->first_slice;
+      view->layers = layers;
+   }
+   /* a view given no swizzle keeps its parent's (my choice) */
+   if (info->has_swizzle) {
+      for (unsigned i = 0; i < 4; i++) {
+         if (!pipe_swizzle_of(info->swizzle[i], &view->swizzle[i])) {
+            free(view);
+            *why = "texture swizzle out of range";
+            return NULL;
+         }
+      }
+   }
+   return view;
+}
+
+unsigned
+agx_metal_image_first_level(const struct agx_metal_image *image)
+{
+   return image->first_level;
+}
+
+unsigned
+agx_metal_image_first_layer(const struct agx_metal_image *image)
+{
+   return image->first_layer;
 }
 
 void
@@ -377,7 +496,7 @@ agx_metal_image_levels(const struct agx_metal_image *image)
 unsigned
 agx_metal_image_slices(const struct agx_metal_image *image)
 {
-   return image->type == AGX_METAL_IMAGE_3D ? 1 : image->layout.depth_px;
+   return image->type == AGX_METAL_IMAGE_3D ? 1 : image->layers;
 }
 
 static bool
@@ -420,9 +539,9 @@ texture_dimension(const struct agx_metal_image *image, bool storage)
    UNREACHABLE("image type");
 }
 
-/* hk_image_view.c pack_texture (220-445) for a view of the whole image:
- * HK_DESC_USAGE_SAMPLED or (STORAGE) HK_DESC_USAGE_STORAGE, every level and
- * layer. */
+/* hk_image_view.c pack_texture (220-445) for the image or a view of it:
+ * HK_DESC_USAGE_SAMPLED or (STORAGE) HK_DESC_USAGE_STORAGE, the view's levels
+ * and layers. */
 bool
 agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool storage, void *out)
 {
@@ -431,17 +550,19 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool s
    const struct util_format_description *desc = util_format_description(p_format);
    /* the descriptor's depth (322-330, 423): a 3D image's depth, a cube's
     * count of cubes when sampled, every other view's layers (one for a type
-    * without them; the layout's depth_px is the layer count otherwise) */
+    * without them) */
    unsigned layers;
    switch (image->type) {
    case AGX_METAL_IMAGE_2D_ARRAY:
    case AGX_METAL_IMAGE_1D_ARRAY:
+      layers = image->layers;
+      break;
    case AGX_METAL_IMAGE_3D:
       layers = layout->depth_px;
       break;
    case AGX_METAL_IMAGE_CUBE:
    case AGX_METAL_IMAGE_CUBE_ARRAY:
-      layers = storage ? layout->depth_px : layout->depth_px / 6;
+      layers = storage ? image->layers : image->layers / 6;
       break;
    default:
       layers = 1;
@@ -467,12 +588,13 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool s
    cfg.swizzle_g = agx_channel_from_pipe(out_swizzle[1]);
    cfg.swizzle_b = agx_channel_from_pipe(out_swizzle[2]);
    cfg.swizzle_a = agx_channel_from_pipe(out_swizzle[3]);
-   /* an unblocked format: the whole chain from the image's start (355-359) */
-   cfg.address = va + ail_get_layer_offset_B(layout, 0);
+   /* a view of the view format's own size class (355-359): the view's first
+    * layer, the image's size, the view's levels */
+   cfg.address = va + ail_get_layer_offset_B(layout, image->first_layer);
    cfg.width = layout->width_px;
    cfg.height = layout->height_px;
-   cfg.first_level = 0;
-   cfg.last_level = image->levels - 1; /* the view's level count (356-358) */
+   cfg.first_level = image->first_level;
+   cfg.last_level = image->first_level + image->levels - 1;
    cfg.srgb = desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB; /* 401 */
    cfg.unk_mipmapped = layout->levels > 1;                      /* 402 */
    cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3; /* 403 */
@@ -497,14 +619,22 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
    if (!hk_native_pbe_hardware_supported(generation) ||  /* 457-460 */
        image->type == AGX_METAL_IMAGE_2D_MULTISAMPLE)
       return false;
-   /* the layers: a 3D image's depth, an array's (a cube's faces) layers
+   /* the layers: a 3D image's depth, a view's (a cube's faces) layers
     * (hk_image_view.c pack_pbe, `layers`). The M5 (G17G) stores a layered
     * image as 3D with the layer in z (layers_as_3d, 514-524) and a 3D one
-    * natively; one layer is 2D (1D as 2D, translate_image_view_type). At
-    * level 0 hk's depth scaling (649-654) and its store window (more than
-    * HK_M5_STORE_MAX_SLICES slices) do not arise: at most 2048 layers. */
-   const unsigned layers = image->type == AGX_METAL_IMAGE_2D || image->type == AGX_METAL_IMAGE_1D
-                              ? 1 : layout->depth_px;
+    * natively; one layer is 2D (1D as 2D, translate_image_view_type). */
+   const bool two_d = image->type == AGX_METAL_IMAGE_2D || image->type == AGX_METAL_IMAGE_1D;
+   const bool is_3d = image->type == AGX_METAL_IMAGE_3D;
+   const unsigned level = image->first_level;
+   unsigned layers = two_d ? 1 : is_3d ? layout->depth_px : image->layers;
+   /* 649-654: a layered store described as 3D at a later level is that
+    * many layers << level deep; past HK_M5_STORE_MAX_SLICES (2048) hk stores
+    * through a window instead, which is not done here */
+   if (!two_d && !is_3d && level) {
+      if (((uint64_t)layers << level) > 2048)
+         return false;
+      layers <<= level;
+   }
 
    /* hk_padded_image_format and hk_scaled_texture_format leave these
     * formats as they are (471-476) */
@@ -529,19 +659,19 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
       else if (desc->swizzle[i] == 3)
          cfg.swizzle_a = i;
    }
-   cfg.buffer = va + ail_get_layer_offset_B(layout, 0);      /* 588, 639 */
+   cfg.buffer = va + ail_get_layer_offset_B(layout, image->first_layer); /* 588, 639 */
    cfg.unk_mipmapped = layout->levels > 1;                   /* 589 */
    cfg.width = layout->width_px;                             /* 640-642 */
    cfg.height = layout->height_px;
-   cfg.level = 0;
+   cfg.level = level;                                        /* the view's first level */
    cfg.layers = layers;                                      /* 656 */
-   cfg.levels = image->levels;                               /* 665 */
+   cfg.levels = image->image_levels;                         /* 665: the image's, vk.mip_levels */
    cfg.page_aligned_layers = layout->page_aligned_layers;    /* 678 */
 
    /* the image-atomic word of the storage record (727-743) */
    if (!hk_pack_g17p_image_atomic_sw(ail_get_level_offset_B(layout, cfg.level),
-                                     layout->tilesize_el[0].width_el,
-                                     layout->tilesize_el[0].height_el,
+                                     layout->tilesize_el[level].width_el,
+                                     layout->tilesize_el[level].height_el,
                                      layout->layer_stride_B, 1, atomic_sw))
       return false;
 
@@ -574,6 +704,8 @@ agx_metal_image_upload(const struct agx_metal_image *image, void *map, unsigned 
    const struct ail_layout *layout = &image->layout;
    const enum pipe_format format = layout->format;
    const unsigned blocksize_B = util_format_get_blocksize(format);
+   level += image->first_level; /* a view's levels and layers */
+   layer += image->first_layer;
    char *dst = (char *)map + ail_get_layer_level_B(layout, layer, level);
    if (!ail_is_level_twiddled_uncompressed(layout, level)) {
       /* rows of blocks (ail_tile converts its pixels itself) */
@@ -598,6 +730,8 @@ agx_metal_image_download(const struct agx_metal_image *image, const void *map,
    const struct ail_layout *layout = &image->layout;
    const enum pipe_format format = layout->format;
    const unsigned blocksize_B = util_format_get_blocksize(format);
+   level += image->first_level; /* a view's levels and layers */
+   layer += image->first_layer;
    const char *src = (const char *)map + ail_get_layer_level_B(layout, layer, level);
    if (!ail_is_level_twiddled_uncompressed(layout, level)) {
       const uint32_t src_pitch = ail_get_linear_stride_B(layout, level);

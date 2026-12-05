@@ -282,8 +282,9 @@ bool RenderCommandEncoder::init() {
       struct agx_metal_attachment &att = pass.colour[i];
       att.layout = agx_metal_image_layout(colour->image());
       att.base = colour->va();
-      att.level = unsigned(ca.level);
-      att.layer = 0;
+      /* a view's own first level and layer (0 for a texture) */
+      att.level = colour->firstLevel() + unsigned(ca.level);
+      att.layer = colour->firstLayer();
       att.format = (enum pipe_format)agx_metal_image_pipe_format(colour->image());
       /* Load loads; Clear, DontCare and Default clear (a defined start, my
        * choice); the end of tile always stores, except a resolve only */
@@ -295,8 +296,8 @@ bool RenderCommandEncoder::init() {
       if (resolveTexture) {
          att.resolve_layout = agx_metal_image_layout(resolveTexture->image());
          att.resolve_base = resolveTexture->va();
-         att.resolve_level = unsigned(ca.resolveLevel);
-         att.resolve_layer = 0;
+         att.resolve_level = resolveTexture->firstLevel() + unsigned(ca.resolveLevel);
+         att.resolve_layer = resolveTexture->firstLayer();
          _retained.push_back(resolveTexture);
       }
       att.clear_colour[0] = float(ca.clearColor.red);
@@ -322,6 +323,8 @@ bool RenderCommandEncoder::init() {
       }
       pass.depth.layout = agx_metal_image_layout(depth->image());
       pass.depth.base = depth->va();
+      pass.depth.level = depth->firstLevel();
+      pass.depth.layer = depth->firstLayer();
       pass.depth.format = PIPE_FORMAT_Z32_FLOAT;
       pass.depth.load = d.depthAttachment->loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
       pass.depth.store = AGX_METAL_STORE;
@@ -344,6 +347,8 @@ bool RenderCommandEncoder::init() {
       }
       pass.stencil.layout = layout;
       pass.stencil.base = stencil->va() + offset;
+      pass.stencil.level = stencil->firstLevel();
+      pass.stencil.layer = stencil->firstLayer();
       pass.stencil.format = PIPE_FORMAT_S8_UINT;
       pass.stencil.load = d.stencilAttachment->loadAction == Indium::LoadAction::Load ? AGX_METAL_LOAD : AGX_METAL_CLEAR;
       pass.stencil.store = AGX_METAL_STORE;

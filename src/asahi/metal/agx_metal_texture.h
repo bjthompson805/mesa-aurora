@@ -92,6 +92,25 @@ struct agx_metal_image *agx_metal_image_create(const struct agx_metal_image_info
                                                const char **why);
 void agx_metal_image_free(struct agx_metal_image *image);
 
+/* A view of an image (MTLTexture newTextureViewWithPixelFormat:...): the
+ * view's format (same size class), type, levels and slices counted from the
+ * parent's own first level and slice (slices are layers, a cube's faces;
+ * one, slice 0, for a 3D view); a swizzle, or the parent's. Freed with
+ * agx_metal_image_free; the memory stays the parent's. */
+struct agx_metal_view_info {
+   unsigned pixel_format; /* MTLPixelFormat */
+   enum agx_metal_image_type type;
+   uint32_t first_level, levels, first_slice, slices;
+   bool has_swizzle;
+   uint8_t swizzle[4]; /* MTLTextureSwizzle */
+};
+struct agx_metal_image *agx_metal_image_view_create(const struct agx_metal_image *parent,
+                                                    const struct agx_metal_view_info *info,
+                                                    const char **why);
+/* where a view starts in its image's levels and layers (0 for an image) */
+unsigned agx_metal_image_first_level(const struct agx_metal_image *image);
+unsigned agx_metal_image_first_layer(const struct agx_metal_image *image);
+
 /* the memory it takes, and the alignment of its start */
 uint64_t agx_metal_image_size(const struct agx_metal_image *image);
 unsigned agx_metal_image_alignment(void);
