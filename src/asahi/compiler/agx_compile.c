@@ -5692,6 +5692,26 @@ agx_lower_g17g_retry_float_operands(agx_context *ctx)
          continue;
       }
 
+      /* A 16-bit integer multiply-add by a constant (WoW's imad d16, s16,
+       * #6, #0 in a Metal-source kernel) has no grounded immediate form:
+       * take the factor from a register. */
+      if (I->op == AGX_OPCODE_IMAD && I->nr_dests == 1 && I->nr_srcs == 3 &&
+          I->dest[0].size == AGX_SIZE_16 && !I->shift) {
+         bool changed = false;
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE || I->src[s].abs)
+               continue;
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+            const uint16_t value = I->src[s].neg ? -(uint16_t)I->src[s].value : I->src[s].value;
+            I->src[s] = agx_mov_imm(&b, 16, value);
+            changed = true;
+         }
+         if (changed) {
+            progress = true;
+            continue;
+         }
+      }
+
       /* Other absolute sources of a half multiply: a saturating one has no
        * grounded form with a modifier at all (agx3_pack_binary.c takes
        * hmul.sat only unmodified; WoW's hmul.sat d, |s0|, s1 in a fragment
