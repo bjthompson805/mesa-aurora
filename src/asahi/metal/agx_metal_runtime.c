@@ -7,8 +7,10 @@
  * device code (agx_device.h) and the Metal front end (agx_metal.h).
  */
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,8 +24,10 @@
 #include "compiler/air/nir_air.h"
 #include "compiler/glsl_types.h"
 #include "drm-uapi/asahi_drm.h"
+#include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/ralloc.h"
+#include "util/simple_mtx.h"
 
 #define CHIP AGX_CHIP_G17G /* the M5's GPU */
 
@@ -240,9 +244,178 @@ metal_stage(unsigned stage)
    }
 }
 
+/* -- the shader cache ------------------------------------------------------ */
+
+/* Compiled shaders on disk, as Metal keeps them on macOS: WoW creates its
+ * pipelines at every start and compiling them all takes minutes here. One
+ * file per shader in $XDG_CACHE_HOME/indium-agx (or ~/.cache/indium-agx),
+ * named by a BLAKE3 of the AIR module, the compile options and the identity
+ * of this library's file (its path, size and modification time, so every
+ * rebuild of the compiler starts afresh). An entry is the shader struct
+ * with its two pointers cleared, then its code and its constant data. A
+ * missing or bad entry is compiled and written again; writes go through a
+ * temporary file and rename(2). INDIUM_AGX_SHADER_CACHE=0 turns it off. My
+ * design: Mesa's disk_cache needs a compression library the Darwin build
+ * does not have. */
+#define SHADER_CACHE_MAGIC   0x58474149u /* "IAGX" */
+#define SHADER_CACHE_VERSION 1u
+
+struct shader_cache_header {
+   uint32_t magic, version;
+   uint32_t shader_size, binary_size, constant_size, pad;
+};
+
+static const char *
+shader_cache_dir(void)
+{
+   static char dir[1024];
+   static int state; /* 0 unknown, 1 usable, -1 off */
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   simple_mtx_lock(&lock);
+   if (state == 0) {
+      const char *off = getenv("INDIUM_AGX_SHADER_CACHE");
+      const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+      char base[1024];
+      state = -1;
+      if (!(off && strcmp(off, "0") == 0) && ((xdg && *xdg) || (home && *home))) {
+         if (xdg && *xdg)
+            snprintf(base, sizeof(base), "%s", xdg);
+         else
+            snprintf(base, sizeof(base), "%s/.cache", home);
+         snprintf(dir, sizeof(dir), "%s/indium-agx", base);
+         mkdir(base, 0755);
+         if (mkdir(dir, 0755) == 0 || errno == EEXIST)
+            state = 1;
+      }
+   }
+   simple_mtx_unlock(&lock);
+   return state == 1 ? dir : NULL;
+}
+
+static void
+shader_cache_path(char *path, size_t len, const char *dir, const void *bitcode, size_t size,
+                  bool no_cprog, unsigned samples)
+{
+   static char identity[1200];
+   static bool have_identity;
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   simple_mtx_lock(&lock);
+   if (!have_identity) {
+      Dl_info info;
+      struct stat st;
+      if (dladdr((const void *)agx_metal_shader_compile, &info) && info.dli_fname &&
+          stat(info.dli_fname, &st) == 0)
+         snprintf(identity, sizeof(identity), "%s %lld %lld", info.dli_fname,
+                  (long long)st.st_size, (long long)st.st_mtime);
+      else
+         snprintf(identity, sizeof(identity), "unknown build %s %s", __DATE__, __TIME__);
+      have_identity = true;
+   }
+   simple_mtx_unlock(&lock);
+
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   const uint32_t options[3] = {SHADER_CACHE_VERSION, no_cprog, samples};
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, identity, strlen(identity));
+   _mesa_blake3_update(&ctx, options, sizeof(options));
+   _mesa_blake3_update(&ctx, bitcode, size);
+   _mesa_blake3_final(&ctx, hash);
+   char hex[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(hex, hash);
+   snprintf(path, len, "%s/%s", dir, hex);
+}
+
+static struct agx_metal_shader *
+shader_cache_load(const char *path)
+{
+   FILE *f = fopen(path, "rb");
+   if (!f)
+      return NULL;
+   struct shader_cache_header h;
+   struct agx_metal_shader *sh = calloc(1, sizeof(*sh));
+   bool ok = sh && fread(&h, sizeof(h), 1, f) == 1 && h.magic == SHADER_CACHE_MAGIC &&
+             h.version == SHADER_CACHE_VERSION && h.shader_size == sizeof(*sh) &&
+             fread(sh, sizeof(*sh), 1, f) == 1 && h.binary_size == sh->part.info.binary_size &&
+             h.constant_size == sh->constant_data_size;
+   if (sh) {
+      /* whatever the file held there, these are no pointers of ours */
+      sh->part.binary = NULL;
+      sh->constant_data = NULL;
+   }
+   if (ok) {
+      sh->part.binary = h.binary_size ? malloc(h.binary_size) : NULL;
+      sh->constant_data = h.constant_size ? malloc(h.constant_size) : NULL;
+      ok = (!h.binary_size || (sh->part.binary &&
+                               fread(sh->part.binary, h.binary_size, 1, f) == 1)) &&
+           (!h.constant_size || (sh->constant_data &&
+                                 fread(sh->constant_data, h.constant_size, 1, f) == 1));
+   }
+   fclose(f);
+   if (!ok) {
+      agx_metal_shader_free(sh);
+      return NULL;
+   }
+   return sh;
+}
+
+static void
+shader_cache_store(const char *path, const struct agx_metal_shader *sh)
+{
+   char tmp[1100];
+   static unsigned counter;
+   snprintf(tmp, sizeof(tmp), "%s.%d.%u.tmp", path, (int)getpid(),
+            __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED));
+   FILE *f = fopen(tmp, "wb");
+   if (!f)
+      return;
+   struct agx_metal_shader copy = *sh;
+   copy.part.binary = NULL;
+   copy.constant_data = NULL;
+   const struct shader_cache_header h = {
+      .magic = SHADER_CACHE_MAGIC,
+      .version = SHADER_CACHE_VERSION,
+      .shader_size = sizeof(copy),
+      .binary_size = sh->part.info.binary_size,
+      .constant_size = sh->constant_data_size,
+   };
+   bool ok = fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(&copy, sizeof(copy), 1, f) == 1 &&
+             (!h.binary_size || fwrite(sh->part.binary, h.binary_size, 1, f) == 1) &&
+             (!h.constant_size || fwrite(sh->constant_data, h.constant_size, 1, f) == 1);
+   ok &= fclose(f) == 0;
+   if (!ok || rename(tmp, path) != 0)
+      unlink(tmp);
+}
+
+static struct agx_metal_shader *
+shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
+                        enum agx_metal_stage *stage, char **why);
+
 struct agx_metal_shader *
 agx_metal_shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
                          enum agx_metal_stage *stage, char **why)
+{
+   const char *dir = shader_cache_dir();
+   char path[1100];
+   if (dir) {
+      shader_cache_path(path, sizeof(path), dir, bitcode, size, no_cprog, samples);
+      struct agx_metal_shader *sh = shader_cache_load(path);
+      if (sh) {
+         *why = NULL;
+         *stage = metal_stage(sh->stage);
+         return sh;
+      }
+   }
+   struct agx_metal_shader *sh =
+      shader_compile_uncached(bitcode, size, no_cprog, samples, stage, why);
+   if (sh && dir)
+      shader_cache_store(path, sh);
+   return sh;
+}
+
+static struct agx_metal_shader *
+shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
+                        enum agx_metal_stage *stage, char **why)
 {
    *why = NULL;
    *stage = AGX_METAL_STAGE_OTHER;
