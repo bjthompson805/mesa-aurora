@@ -1393,12 +1393,11 @@ build_graphics_program(struct agx_metal_pass *pass, const struct agx_linked_shad
                      .nr_samples = tib->nr_samples,
                      .tile_size_px = tib->tile_size},
    };
-   if (desc.scratch_size) {
-      fprintf(stderr, "agx_metal: %s scratch %u (linked %u, spectpr %u, main part %u)\n",
-              fragment ? "fragment" : "vertex", desc.scratch_size, linked->scratch_size,
-              linked->agx3_spectpr_scratch_size, main->info.scratch_size);
-      REFUSE("graphics scratch is not handled yet");
-   }
+   /* scratch: on the M5 the program carries its size and the render
+    * command's per-stage resources ask the firmware for that much
+    * thread-private storage (primary_bytes, hk_m5_note_render_resources:
+    * agx_metal_pass_draw records it); no helper program, which libagx does
+    * not build for G17G */
    size_t capacity;
    if (!agx3_g17g_graphics_program_bound(CHIP, ranges, count, &capacity))
       REFUSE("graphics program bound");
